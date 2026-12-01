@@ -1041,6 +1041,12 @@ fn rustc(
 
     let root_output = build_runner.files().host_dest().map(|v| v.to_path_buf());
     let build_dir = build_runner.bcx.ws.build_dir().into_path_unlocked();
+    let shared_registry_root = build_runner
+        .bcx
+        .gctx
+        .cli_unstable()
+        .ohm_shared_registry_cache
+        .then(|| build_dir.clone());
     let pkg_root = unit.pkg.root().to_path_buf();
     let cwd = rustc
         .get_cwd()
@@ -1295,7 +1301,13 @@ fn rustc(
                 mode,
             )?;
             if let Some(ref root_output) = root_output {
-                add_plugin_deps(&mut rustc, &script_outputs, &build_scripts, root_output)?;
+                add_plugin_deps(
+                    &mut rustc,
+                    &script_outputs,
+                    &build_scripts,
+                    root_output,
+                    shared_registry_root.as_deref(),
+                )?;
             }
             if message_provenance.is_some() {
                 build_script_overrides_loader = script_metadatas
@@ -1774,6 +1786,7 @@ fn add_plugin_deps(
     build_script_outputs: &BuildScriptOutputs,
     build_scripts: &BuildScripts,
     root_output: &Path,
+    shared_registry_root: Option<&Path>,
 ) -> CargoResult<()> {
     let var = paths::dylib_path_envvar();
     let search_path = rustc.get_env(var).unwrap_or_default();
@@ -1785,6 +1798,7 @@ fn add_plugin_deps(
         search_path.append(&mut filter_dynamic_search_path(
             output.library_paths.iter().map(AsRef::as_ref),
             root_output,
+            shared_registry_root,
         ));
     }
     let search_path = paths::join_paths(&search_path, var)?;
@@ -1804,15 +1818,36 @@ fn get_dynamic_search_path(path: &Path) -> &Path {
 // Strip off prefixes like "native=" or "framework=" and filter out directories
 // **not** inside our output directory since they are likely spurious and can cause
 // clashes with system shared libraries (issue #3366).
-fn filter_dynamic_search_path<'a, I>(paths: I, root_output: &Path) -> Vec<PathBuf>
+fn filter_dynamic_search_path<'a, I>(
+    paths: I,
+    root_output: &Path,
+    shared_registry_root: Option<&Path>,
+) -> Vec<PathBuf>
 where
     I: Iterator<Item = &'a PathBuf>,
 {
     let mut search_path = vec![];
+    let shared_registry_root = shared_registry_root.and_then(|root| root.canonicalize().ok());
     for dir in paths {
         let dir = get_dynamic_search_path(dir);
         if dir.starts_with(&root_output) {
             search_path.push(dir.to_path_buf());
+        } else if let Some(root) = &shared_registry_root
+            && let Ok(canonical) = dir.canonicalize()
+            && let Ok(relative) = canonical.strip_prefix(root)
+            && {
+                let components = relative
+                    .components()
+                    .map(|component| component.as_os_str())
+                    .collect::<Vec<_>>();
+                components.windows(6).any(|directory| {
+                    directory[0] == OsStr::new("build")
+                        && directory[1] == OsStr::new("registries")
+                        && directory[5] == OsStr::new("out")
+                })
+            }
+        {
+            search_path.push(canonical);
         } else {
             debug!(
                 "Not including path {} in runtime library search path because it is \
@@ -2063,6 +2098,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
 
     let crate_name = unit.target.crate_name();
     let is_json_output = build_runner.bcx.build_config.intent.wants_doc_json_output();
+    let output_marker = rustdoc_output_marker(build_runner, unit);
     let doc_dir = build_runner.files().output_dir(unit);
     // Create the documentation directory ahead of time as rustdoc currently has
     // a bug where concurrent invocations will race to create this directory if
@@ -2148,6 +2184,28 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
             }
         }
 
+        // Different build contexts and profiles can render into the same crate directory.
+        // Serialize replacement even when the callers use different build-directory locks.
+        let mut _output_locks = Vec::new();
+        if output_marker.is_some() {
+            use crate::util::flock::FileLock;
+
+            // Keep the lock name no longer than Cargo's doc-lib-<crate>.json fingerprint.
+            let path = doc_dir.with_file_name(format!(".ohm-rustdoc-{crate_name}"));
+            _output_locks.push(FileLock::for_rustdoc(&path)?);
+            // Coordinate with older Cargo processes wherever their lock name is valid.
+            match FileLock::for_rustdoc(&path.with_extension("lock")) {
+                Err(error)
+                    if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        error.kind() == std::io::ErrorKind::InvalidFilename
+                    }) => {}
+                lock => _output_locks.push(lock?),
+            }
+        }
+        #[cfg(unix)]
+        for lock in _output_locks {
+            rustdoc.inherit_file(Arc::new(lock.into_file()));
+        }
         if !is_json_output {
             let crate_dir = doc_dir.join(&crate_name);
             if crate_dir.exists() {
@@ -2209,6 +2267,12 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
             paths::set_file_time_no_err(dep_info_loc, timestamp);
         }
 
+        if let Some(marker) = output_marker
+            && marker.with_file_name("index.html").is_file()
+        {
+            // Replacing the crate directory removes every previous writer's marker.
+            paths::write_atomic_no_follow(&marker, b"")?;
+        }
         Ok(())
     }))
 }
@@ -3752,6 +3816,21 @@ fn scrape_output_path(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoR
     build_runner
         .outputs(unit)
         .map(|outputs| outputs[0].path.clone())
+}
+
+/// Identifies the unit whose HTML currently occupies the shared crate directory.
+fn rustdoc_output_marker(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<PathBuf> {
+    if !unit.mode.is_doc() || build_runner.bcx.build_config.intent.wants_doc_json_output() {
+        return None;
+    }
+    let files = build_runner.files();
+    let owner = crate::util::short_hash(&files.fingerprint_file_path(unit, ""));
+    Some(
+        files
+            .output_dir(unit)
+            .join(unit.target.crate_name())
+            .join(format!(".ohm-doc-{owner}")),
+    )
 }
 
 /// Gets the dep-info file emitted by rustdoc.

@@ -247,6 +247,7 @@ openssl = { workspace = true, optional = true }
 openssl-src = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
 cargo-credential-wincred.workspace = true
 
 [target.'cfg(windows)'.dependencies.windows-sys]
