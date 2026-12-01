@@ -2054,6 +2054,7 @@ fn spawn_shared_registry_cargo(
                     && (line.contains("Compiling") || line.contains("Checking")))
                     || line.contains(lock)
             }) || line.contains("Blocking waiting for file lock on build directory")
+                || line.contains("Blocking waiting for file lock on workspace build directory")
             {
                 let _ = ready.send(index);
             }
@@ -2138,6 +2139,56 @@ fn finish_shared_registry_cargos(mut children: Vec<SharedRegistryChild>) -> Vec<
         "concurrent Cargo processes deadlocked: {outputs:#?}"
     );
     outputs
+}
+
+#[cargo_test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn shared_registry_clean_waits_only_for_its_own_workspace() {
+    Package::new("clean-dependency", "1.0.0").publish();
+    let shared = paths::root().join("shared-build");
+    let [active, other] = ["active", "other"].map(|name| {
+        let project = project_in(name)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n\n[dependencies]\nclean-dependency = \"1.0.0\"\n",
+            )
+            .file("src/lib.rs", "")
+            .build();
+        project
+            .shared_registry_cargo("-Zohm-shared-registry-cache build")
+            .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+            .env("CARGO_BUILD_BUILD_DIR", &shared)
+            .run();
+        project
+    });
+    let guards = ["debug/.cargo-build-lock"].map(|path| {
+        let guard = std::fs::File::open(shared.join(path)).unwrap();
+        guard.lock_shared().unwrap();
+        guard
+    });
+    let private = std::fs::File::open(active.root().join("target/.ohm-build-lock")).unwrap();
+    private.lock_shared().unwrap();
+    let clean = |project: &cargo_test_support::Project| {
+        project
+            .shared_registry_cargo("-Zohm-shared-registry-cache clean")
+            .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+            .env("CARGO_BUILD_BUILD_DIR", &shared)
+            .build_command()
+    };
+    let (ready, queued) = mpsc::channel();
+    let other_clean = spawn_shared_registry_cargo(clean(&other), 0, &[], ready.clone());
+    execs().run_output(&finish_shared_registry_cargos(vec![other_clean])[0]);
+    assert!(!other.root().join("target/debug").exists());
+    assert!(active.root().join("target/debug").exists());
+
+    let mut active_clean = [spawn_shared_registry_cargo(clean(&active), 0, &[], ready)];
+    wait_for_shared_registry_barriers(&queued, &mut active_clean);
+    assert!(active.root().join("target/debug").exists());
+    private.unlock().unwrap();
+    execs().run_output(&finish_shared_registry_cargos(Vec::from(active_clean))[0]);
+    assert!(!active.root().join("target/debug").exists());
+    assert!(shared.join("debug/build/registries").is_dir());
+    drop(guards);
 }
 
 #[cargo_test]
@@ -2853,21 +2904,27 @@ fn shared_registry_cache_automatically_shares_explicit_build_directories() {
 
     assert!(shared.join(".ohm-shared-registry-cache-v1").is_file());
     assert!(shared.join("debug/build/registries").is_dir());
-    for workspace in std::fs::read_dir(shared.join("debug/build/workspaces")).unwrap() {
-        assert!(
-            !workspace
+    assert!(!shared.join("debug/build/workspaces").exists());
+    assert!(!shared.join("debug/incremental").exists());
+    for project in [&left, &right] {
+        for workspace in
+            std::fs::read_dir(project.root().join("target/debug/build/workspaces")).unwrap()
+        {
+            assert!(
+                !workspace
+                    .unwrap()
+                    .path()
+                    .join(".ohm-worktree-seed-deny-v7")
+                    .exists()
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(project.root().join("target/debug/incremental"))
                 .unwrap()
-                .path()
-                .join(".ohm-worktree-seed-deny-v7")
-                .exists()
+                .count(),
+            1
         );
     }
-    assert_eq!(
-        std::fs::read_dir(shared.join("debug/incremental"))
-            .expect("read workspace-private incremental directories")
-            .count(),
-        2,
-    );
 
     right
         .cargo("check -v")
@@ -2948,7 +3005,7 @@ fn shared_registry_cache_preserves_cross_workspace_reuse_and_private_early_cutof
         .with_stderr_contains("[CHECKING] cutoff-shared-registry v1.0.0")
         .run();
 
-    let workspace_root = shared.join("debug/build/workspaces");
+    let workspace_root = left.root().join("target/debug/build/workspaces");
     let left_namespaces = std::fs::read_dir(&workspace_root)
         .expect("left workspace namespace should exist")
         .map(|entry| {
@@ -2991,7 +3048,7 @@ fn shared_registry_cache_preserves_cross_workspace_reuse_and_private_early_cutof
         .run();
     drop(left_workspace_lock);
 
-    let right_namespace = std::fs::read_dir(&workspace_root)
+    let right_namespace = std::fs::read_dir(right.root().join("target/debug/build/workspaces"))
         .expect("right workspace namespace should exist")
         .filter_map(Result::ok)
         .find(|entry| !left_namespaces.contains(&entry.file_name()))
@@ -3300,7 +3357,7 @@ fn shared_registry_cache_allows_nested_builds_with_distinct_target_directories()
 
     assert!(parent_target.is_dir());
     assert!(nested_target.is_dir());
-    let namespaces = std::fs::read_dir(shared.join("debug/build/workspaces"))
+    let namespaces = std::fs::read_dir(parent_target.join("debug/build/workspaces"))
         .expect("the outer workspace should have a private namespace")
         .map(|entry| entry.expect("workspace namespace should be readable"))
         .collect::<Vec<_>>();
@@ -3369,7 +3426,7 @@ fn shared_registry_cache_isolates_target_directories_and_cleans_only_their_priva
         .with_stderr_contains("[CHECKING] target-isolation-registry v1.0.0")
         .run();
 
-    let workspace_root = shared.join("debug/build/workspaces");
+    let workspace_root = left_target.join("debug/build/workspaces");
     let left_namespace = std::fs::read_dir(&workspace_root)
         .expect("left target namespace should exist")
         .next()
@@ -3398,7 +3455,7 @@ fn shared_registry_cache_isolates_target_directories_and_cleans_only_their_priva
         .with_stderr_contains("[CHECKING] target-isolation-app v0.1.0 ([..])")
         .run();
 
-    let right_namespace = std::fs::read_dir(&workspace_root)
+    let right_namespace = std::fs::read_dir(right_target.join("debug/build/workspaces"))
         .expect("both target namespaces should exist")
         .filter_map(Result::ok)
         .find(|entry| entry.path() != left_namespace)
@@ -3486,7 +3543,7 @@ fn shared_registry_cache_canonicalizes_symlinked_target_directories() {
         .run();
 
     assert_eq!(
-        std::fs::read_dir(shared.join("debug/build/workspaces"))
+        std::fs::read_dir(target.join("debug/build/workspaces"))
             .expect("canonical target aliases should share one namespace")
             .count(),
         1,
@@ -3960,14 +4017,11 @@ registry:left:left
 "#]])
         .run();
 
-    let incremental = shared_build_dir.join("debug/incremental");
-    assert_eq!(
-        std::fs::read_dir(&incremental)
-            .expect("read private workspace incremental directories")
-            .count(),
-        2,
-        "each worktree must retain a separate incremental directory",
-    );
+    assert!(!shared_build_dir.join("debug/incremental").exists());
+    for project in [&left, &right] {
+        let incremental = project.root().join("target/debug/incremental");
+        assert_eq!(std::fs::read_dir(incremental).unwrap().count(), 1);
+    }
 }
 
 #[cargo_test]
@@ -5116,7 +5170,7 @@ fn native_tool_closure_sharing(http_mirror: bool) {
     }
 
     assert!(shared.join("debug/build/registries").is_dir());
-    assert!(shared.join("debug/build/workspaces").is_dir());
+    assert!(!shared.join("debug/build/workspaces").exists());
 }
 
 #[cfg(unix)]
@@ -5557,6 +5611,192 @@ fn shared_registry_cache_rejects_injected_dynamic_loaders() {
         .with_stderr_does_not_contain("[COMPILING] injected-loader-registry v1.0.0")
         .with_stdout_data("13\n")
         .run();
+}
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn shared_registry_cache_reuses_built_dependencies_with_an_unset_loader_path() {
+    Package::new("unset-loader-registry", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 23 }")
+        .publish();
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "unset-loader-cache-app"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            unset-loader-registry = "1.0.0"
+            "#,
+        )
+        .file(
+            ".cargo/config.toml",
+            r#"
+            [env]
+            LD_LIBRARY_PATH = { value = "ignored-relative-loader-directory", force = true }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { unset_loader_registry::value() }",
+        )
+        .build();
+    let shared = paths::root().join("unset-loader-shared-build-directory");
+    let search = paths::root().join("unset-loader-alternate-driver-directory");
+    std::fs::create_dir_all(&search).expect("create an initially empty loader search directory");
+
+    p.shared_registry_cargo("-Zohm-shared-registry-cache build")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env_remove("LD_LIBRARY_PATH")
+        .env("DYLD_LIBRARY_PATH", &search)
+        .with_stderr_contains("[COMPILING] unset-loader-registry v1.0.0")
+        .run();
+    p.shared_registry_cargo("-Zohm-shared-registry-cache -Zohm-reuse-built-deps check -v")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache", "ohm-reuse-built-deps"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env_remove("LD_LIBRARY_PATH")
+        .env("DYLD_LIBRARY_PATH", &search)
+        .with_stderr_contains("[FRESH] unset-loader-registry v1.0.0")
+        .with_stderr_does_not_contain("[CHECKING] unset-loader-registry v1.0.0")
+        .run();
+
+    // Keep driver-shadow validation active even when Cargo has no platform
+    // loader path to synthesize. Linux ignores this alternate loader variable,
+    // so an isolated stand-in can exercise rejection without breaking rustc.
+    std::fs::write(
+        search.join(selected_runtime_compiler_driver_filename()),
+        "isolated same-basename compiler-driver stand-in",
+    )
+    .expect("introduce an alternate compiler driver without changing the search path");
+    p.shared_registry_cargo("-Zohm-shared-registry-cache -Zohm-reuse-built-deps check -v")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache", "ohm-reuse-built-deps"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env_remove("LD_LIBRARY_PATH")
+        .env("DYLD_LIBRARY_PATH", &search)
+        .with_stderr_contains("[CHECKING] unset-loader-registry v1.0.0")
+        .run();
+}
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn unset_loader_path_adds_procedural_macro_library_directories() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "plugin-loader-app"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            loader-path-macro = { path = "loader-path-macro" }
+            "#,
+        )
+        .file("src/lib.rs", "loader_path_macro::assert_loader_path!();")
+        .file(
+            "loader-path-macro/Cargo.toml",
+            r#"
+            [package]
+            name = "loader-path-macro"
+            version = "0.1.0"
+            edition = "2021"
+
+            [lib]
+            proc-macro = true
+            "#,
+        )
+        .file(
+            "loader-path-macro/build.rs",
+            r#"fn main() {
+                let directory = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+                    .join("plugin-libraries");
+                std::fs::create_dir_all(&directory).unwrap();
+                println!("cargo::rustc-link-search=native={}", directory.display());
+            }"#,
+        )
+        .file(
+            "loader-path-macro/src/lib.rs",
+            r#"
+            use proc_macro::TokenStream;
+
+            #[proc_macro]
+            pub fn assert_loader_path(_: TokenStream) -> TokenStream {
+                let value = std::env::var_os("LD_LIBRARY_PATH")
+                    .expect("Cargo must add the procedural macro's library directory");
+                let paths = std::env::split_paths(&value).collect::<Vec<_>>();
+                assert!(paths.iter().all(|path| path.is_absolute()), "{paths:?}");
+                assert!(paths.iter().any(|path| path.ends_with("plugin-libraries")), "{paths:?}");
+                TokenStream::new()
+            }
+            "#,
+        )
+        .build();
+
+    // A native build has a host artifact directory, so it exercises
+    // add_plugin_deps after fill_env leaves the loader path unset.
+    p.cargo("-Zbuild-dir-new-layout build")
+        .masquerade_as_nightly_cargo(&["build-dir-new-layout"])
+        .env_remove("LD_LIBRARY_PATH")
+        .run();
+}
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn shared_registry_cache_preserves_explicit_empty_loader_paths() {
+    Package::new("empty-loader-registry", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 29 }")
+        .publish();
+
+    let search = paths::root().join("empty-loader-search-directory");
+    std::fs::create_dir_all(&search).expect("create an absolute loader search directory");
+    for (index, loader_path) in [
+        String::new(),
+        ":".to_owned(),
+        format!(":{}", search.display()),
+        format!("{}:", search.display()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = project_in(&format!("empty-loader-worktree-{index}"))
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "empty-loader-cache-app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                empty-loader-registry = "1.0.0"
+                "#,
+            )
+            .file(
+                "src/lib.rs",
+                "pub fn value() -> u32 { empty_loader_registry::value() }",
+            )
+            .build();
+        let shared = paths::root().join(format!("empty-loader-shared-build-directory-{index}"));
+
+        p.shared_registry_cargo("-Zohm-shared-registry-cache build")
+            .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+            .env("CARGO_BUILD_BUILD_DIR", &shared)
+            .env("LD_LIBRARY_PATH", &loader_path)
+            .with_stderr_contains("[COMPILING] empty-loader-registry v1.0.0")
+            .run();
+        p.shared_registry_cargo("-Zohm-shared-registry-cache -Zohm-reuse-built-deps check -v")
+            .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache", "ohm-reuse-built-deps"])
+            .env("CARGO_BUILD_BUILD_DIR", &shared)
+            .env("LD_LIBRARY_PATH", &loader_path)
+            .with_stderr_contains("[CHECKING] empty-loader-registry v1.0.0")
+            .run();
+    }
 }
 
 #[cargo_test]
@@ -6393,10 +6633,10 @@ fn shared_registry_cache_rebuilds_docs_after_rustdoc_invalidation() {
     let doc = project.root().join("target/doc/registry_doc/index.html");
     assert!(doc.is_file());
     assert_exists_patterns_with_base_dir(
-        &shared,
-        &["debug/build/registries/*/registry-doc/*/fingerprint/doc-lib-registry_doc"],
+        &project.root().join("target"),
+        &["debug/build/workspaces/*/*/registry-doc/*/fingerprint/doc-lib-registry_doc"],
     );
-    let fingerprint = std::fs::read_dir(&shared)
+    let fingerprint = std::fs::read_dir(project.root().join("target"))
         .unwrap()
         .map(Result::unwrap)
         .find(|entry| {
@@ -6493,20 +6733,20 @@ fn shared_registry_cache_keeps_rustdoc_merge_state_private() {
             .is_file()
     );
     assert!(!right.root().join("target/doc/left_doc/index.html").exists());
-    assert_eq!(
-        std::fs::read_dir(&shared_build_dir)
-            .expect("read shared rustdoc build directory")
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
+    for project in [&left, &right] {
+        assert_eq!(
+            std::fs::read_dir(project.root().join("target"))
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|entry| entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with(".rustdoc_fingerprint-")
-            })
-            .count(),
-        2,
-        "each worktree must retain a separate rustdoc merge fingerprint",
-    );
+                    .starts_with(".rustdoc_fingerprint-"))
+                .count(),
+            1,
+            "each worktree keeps its own rustdoc merge fingerprint",
+        );
+    }
 }
 
 #[cargo_test]
@@ -6553,9 +6793,11 @@ fn shared_registry_cache_keeps_test_temporary_directories_private() {
         .env("CARGO_BUILD_BUILD_DIR", &shared_build_dir)
         .run();
 
-    let mut contents = std::fs::read_dir(shared_build_dir.join("tmp"))
-        .expect("read private test temporary directories")
-        .filter_map(Result::ok)
+    assert!(!shared_build_dir.join("tmp").exists());
+    let mut contents = [&left, &right]
+        .into_iter()
+        .flat_map(|project| std::fs::read_dir(project.root().join("target/tmp")).unwrap())
+        .map(Result::unwrap)
         .map(|entry| {
             std::fs::read_to_string(entry.path().join("workspace-marker"))
                 .expect("read private workspace marker")
@@ -6625,7 +6867,14 @@ fn shared_registry_cache_plain_clean_preserves_other_workspaces_and_registries()
         .env("CARGO_BUILD_BUILD_DIR", &shared)
         .run();
 
-    assert!(!left.root().join("target").exists());
+    assert!(left.root().join("target/.ohm-build-lock").is_file());
+    assert!(
+        std::fs::read_dir(left.root().join("target"))
+            .unwrap()
+            .map(Result::unwrap)
+            .all(|entry| entry.file_name() == ".ohm-build-lock"
+                || entry.file_name() == "CACHEDIR.TAG")
+    );
     assert!(
         right
             .root()
