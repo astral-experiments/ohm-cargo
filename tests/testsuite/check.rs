@@ -603,6 +603,59 @@ fn ohm_reuses_built_registry_dependency_closure() {
 }
 
 #[cargo_test]
+fn ohm_built_registry_dependency_reuse_checks_conflicting_runtime_libraries() {
+    Package::new("mixed", "1.0.0")
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[lib]\ncrate-type = [\"rlib\", \"cdylib\"]",
+                basic_manifest("mixed", "1.0.0")
+            ),
+        )
+        .file("src/lib.rs", "pub struct Token;")
+        .publish();
+    Package::new("bridge", "1.0.0")
+        .dep("mixed", "1.0.0")
+        .file(
+            "src/lib.rs",
+            "extern crate mixed; pub fn token() -> mixed::Token { mixed::Token }",
+        )
+        .publish();
+    Package::new("independent", "1.0.0")
+        .file("src/lib.rs", "pub fn value() {}")
+        .publish();
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                bridge = "1"
+                mixed = "1"
+                independent = "1"
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> mixed::Token { independent::value(); bridge::token() }",
+        )
+        .build();
+
+    p.cargo("build").run();
+    p.cargo("-Zohm-reuse-built-deps check -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[CHECKING] mixed v1.0.0")
+        .with_stderr_contains("[CHECKING] bridge v1.0.0")
+        .with_stderr_contains("[FRESH] independent v1.0.0")
+        .run();
+}
+
+#[cargo_test]
 fn ohm_reuses_compatible_test_built_registry_dependencies_when_features_change() {
     Package::new("stable-leaf", "1.0.0")
         .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
@@ -686,6 +739,116 @@ fn ohm_preserves_fresh_checks_after_building_the_same_graph() {
         .with_status(101)
         .with_stderr_contains("error[E0308]: mismatched types")
         .run();
+}
+
+#[cargo_test]
+fn ohm_rebuilds_missing_workspace_metadata_on_the_established_check_graph() {
+    let p = ohm_workspace_project();
+    p.cargo("-Zohm-reuse-built-deps check -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .run();
+    let metadata = p
+        .glob("target/**/libapplication-*.rmeta")
+        .next()
+        .unwrap()
+        .unwrap();
+    p.cargo("build -p local").run();
+
+    std::fs::remove_file(&metadata).unwrap();
+    p.cargo("-Zohm-reuse-built-deps -Zbuild-analysis check -p application -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps", "build-analysis"])
+        .env("CARGO_BUILD_ANALYSIS_ENABLED", "true")
+        .with_stderr_contains("[FRESH] local v1.0.0 [..]")
+        .with_stderr_contains("[CHECKING] application v0.0.1 [..]")
+        .run();
+    assert!(metadata.is_file());
+    assert_eq!(ohm_logged_unit_graphs(0), 1);
+
+    p.change_file("local/src/lib.rs", "pub fn value() -> u32 { false }");
+    std::fs::remove_file(&metadata).unwrap();
+    p.cargo("-Zohm-reuse-built-deps check -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_status(101)
+        .with_stderr_contains("[CHECKING] local v1.0.0 [..]")
+        .with_stderr_contains("error[E0308]: mismatched types")
+        .run();
+}
+
+fn ohm_logged_unit_graphs(index: usize) -> usize {
+    std::fs::read_to_string(paths::log_file(index))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["reason"] == "unit-graph-started")
+        .count()
+}
+
+#[cargo_test]
+fn ohm_rechecks_a_cleaned_package_only_if_its_registry_graph_is_ready() {
+    let p = ohm_workspace_project();
+    p.cargo("-Zohm-reuse-built-deps check -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .run();
+    let dependency = p
+        .glob("target/**/libdependency-*.rmeta")
+        .next()
+        .unwrap()
+        .unwrap();
+    p.cargo("build -p local").run();
+
+    let recheck = || {
+        p.cargo("clean -p application").run();
+        p.cargo("-Zohm-reuse-built-deps -Zbuild-analysis check -p application -v")
+            .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps", "build-analysis"])
+            .env("CARGO_BUILD_ANALYSIS_ENABLED", "true")
+            .with_stderr_contains("[CHECKING] application v0.0.1 [..]")
+            .run();
+    };
+    recheck();
+    assert_eq!(ohm_logged_unit_graphs(0), 1);
+
+    std::fs::remove_file(dependency).unwrap();
+    recheck();
+    assert!(ohm_logged_unit_graphs(1) > 1);
+
+    p.cargo("clean -p application").run();
+    p.change_file("local/src/lib.rs", "pub fn value() -> u32 { false }");
+    p.cargo("-Zohm-reuse-built-deps check -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_status(101)
+        .with_stderr_contains("error[E0308]: mismatched types")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_keeps_a_fresh_alternate_check_after_cleaning_a_package() {
+    let p = ohm_workspace_project();
+    let check = |selection: &str| {
+        let mut command = p.cargo(&format!(
+            "-Zohm-reuse-built-deps check -p application {selection} -v"
+        ));
+        command.masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"]);
+        command
+    };
+    check("").run();
+    let ordinary = p
+        .glob("target/**/libapplication-*.rmeta")
+        .next()
+        .unwrap()
+        .unwrap();
+    p.cargo("build -p local").run();
+    p.cargo("clean -p application").run();
+    check("--lib").run();
+    assert!(
+        !ordinary.exists(),
+        "the alternate check should have its own metadata"
+    );
+
+    check("")
+        .with_stderr_contains("[FRESH] application v0.0.1 [..]")
+        .with_stderr_does_not_contain("[CHECKING]")
+        .run();
+    assert!(!ordinary.exists());
 }
 
 #[cargo_test]
@@ -818,6 +981,77 @@ fn ohm_preserves_fresh_checks_while_holding_shared_workspace_locks() {
 }
 
 #[cargo_test]
+fn ohm_rebuilds_missing_check_output_without_probing_the_same_graph_twice() {
+    if !ohm_compiler_supports_defaults() {
+        return;
+    }
+
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.0.1"))
+        .file("src/lib.rs", "pub fn value() -> u32 { 1 }")
+        .build();
+    p.cargo("check")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .env("__CARGO_OHM_DEFAULTS", "yes")
+        .run();
+    let metadata = p.glob("target/**/libfoo-*.rmeta").next().unwrap().unwrap();
+    std::fs::remove_file(&metadata).unwrap();
+
+    let output = p
+        .cargo("check")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .env("__CARGO_OHM_DEFAULTS", "yes")
+        .env("RUST_FLAGS", "ignored")
+        .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
+        .run();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(
+        stderr
+            .matches("ignoring environment variable `RUST_FLAGS`")
+            .count(),
+        1
+    );
+}
+
+#[cargo_test]
+fn ohm_check_graph_retries_report_manifest_warnings_once() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2024"
+
+                [[example]]
+                name = "demo"
+                required-features = ["missing"]
+
+                [profile.dev.package.removed]
+                opt-level = 2
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .file("examples/demo.rs", "fn main() {}")
+        .build();
+
+    p.cargo("build").run();
+    for _ in 0..2 {
+        let output = ohm_own_library_cargo(&p, "check --examples").run();
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        for warning in [
+            "profile package spec `removed`",
+            "invalid feature `missing`",
+            "no targets matched",
+        ] {
+            assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+        }
+    }
+}
+
+#[cargo_test]
 fn ohm_skips_cold_ordinary_check_graphs_after_test_builds() {
     Package::new("stable", "1.0.0")
         .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
@@ -852,22 +1086,67 @@ fn ohm_skips_cold_ordinary_check_graphs_after_test_builds() {
 
     project.cargo("test --no-run").run();
 
-    let output = project
-        .cargo("-Zohm-reuse-built-deps check -v")
-        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
-        .env("RUST_FLAGS", "ignored")
+    let check = || {
+        let mut check = project.cargo("-Zohm-reuse-built-deps -Zbuild-analysis check -v");
+        check
+            .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps", "build-analysis"])
+            .env("CARGO_BUILD_ANALYSIS_ENABLED", "true");
+        check
+    };
+    let graph_count = |invocation| {
+        let log = std::fs::read_to_string(cargo_test_support::paths::log_file(invocation)).unwrap();
+        let events: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let count = |reason: &str| {
+            events
+                .iter()
+                .filter(|event| event["reason"] == reason)
+                .count()
+        };
+        assert_eq!(count("resolution-started"), 1, "{log}");
+        count("unit-graph-started")
+    };
+    check()
         .with_stderr_contains("[CHECKING] changing v1.0.0")
         .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
         .run();
-    let stderr = String::from_utf8(output.stderr).expect("Cargo diagnostics use UTF-8");
+    assert_eq!(graph_count(0), 2);
+    check()
+        .with_stderr_contains("[FRESH] foo v0.0.1 ([ROOT]/foo)")
+        .run();
+    assert_eq!(graph_count(1), 1);
 
-    assert_eq!(
-        stderr
-            .matches("ignoring environment variable `RUST_FLAGS`")
-            .count(),
-        2,
-        "a cold check should prepare only its initial and selective fallback graphs: {stderr}",
-    );
+    let hint = project
+        .glob("target/.ohm-check-graphs/*.selective-v1")
+        .next()
+        .unwrap()
+        .unwrap();
+    // Trailing JSON whitespace keeps the oversized selection otherwise valid.
+    let mut oversized = std::fs::read(&hint).unwrap();
+    oversized.resize(1024 * 1024 + 1, b' ');
+    for (invocation, invalid) in [(2, b"[truncated".as_slice()), (3, oversized.as_slice())] {
+        std::fs::write(&hint, invalid).unwrap();
+        check()
+            .with_stderr_contains("[FRESH] foo v0.0.1 ([ROOT]/foo)")
+            .run();
+        assert!(graph_count(invocation) > 1);
+    }
+    check()
+        .with_stderr_contains("[FRESH] foo v0.0.1 ([ROOT]/foo)")
+        .run();
+    assert_eq!(graph_count(4), 1);
+
+    let provenance = project
+        .glob("target/**/ohm-message-provenance-lib-stable")
+        .next()
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(provenance).unwrap();
+    check()
+        .with_stderr_contains("[CHECKING] stable v1.0.0")
+        .run();
 }
 
 #[cargo_test]
@@ -2007,6 +2286,9 @@ fn ohm_test_target_reuse_with_defaults() {
         Some("--emit=asm"),
         Some("-Zthreads=8"),
         Some("-Zohm-early-metadata"),
+        Some("-gZthreads=8"),
+        Some("--Z=threads=8"),
+        Some("-gZtime-passes"),
     ] {
         for command in [
             "test --no-run --test integration",
@@ -2027,6 +2309,9 @@ fn ohm_test_target_reuse_with_defaults() {
                     // Explicit flags must survive removal of Cargo's defaults,
                     // even when their text matches an automatically added flag.
                     assert_ohm_metadata_only_check(&output, "integration");
+                    if flags == Some("-gZtime-passes") {
+                        assert_ohm_metadata_only_check(&output, "foo");
+                    }
                 }
             }
         }
@@ -2303,6 +2588,93 @@ fn ohm_test_target_reuse_keeps_independent_targets_reusable() {
     .run();
     assert_ohm_reused_test(&output, "integration");
     assert_ohm_metadata_only_check(&output, "broken");
+}
+
+#[cargo_test]
+fn ohm_native_reuse_respects_the_sbom_path() {
+    let project = ohm_own_library_project();
+    let cargo = |command: &str| {
+        let mut cargo = project.cargo(&format!("-Zohm-reuse-built-deps -Zsbom {command}"));
+        cargo
+            .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps", "sbom"])
+            .env("CARGO_BUILD_SBOM", "true");
+        cargo
+    };
+    let reader = r#"const _: () = assert!(option_env!("CARGO_SBOM_PATH").is_some());"#;
+    project.change_file("tests/cli.rs", reader);
+    cargo("test --no-run --test cli --test integration").run();
+    let output = cargo("check --test cli --test integration --keep-going -v --message-format=json")
+        .with_status(101)
+        .with_stdout_contains("[..]E0080[..]")
+        .run();
+    assert_ohm_metadata_only_check(&output, "cli");
+    assert_ohm_reused_test(&output, "integration");
+    assert_ohm_reused_library(&output, "foo");
+
+    // A checked binary can also reuse its library, even after SBOM generation is turned off.
+    project.change_file(
+        "src/lib.rs",
+        &format!("{reader}\npub fn value() -> u32 {{ 42 }}"),
+    );
+    cargo("build --lib").run();
+    ohm_own_library_cargo(&project, "check --bin foo --message-format=json")
+        .with_status(101)
+        .with_stdout_contains("[..]E0080[..]")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_respects_the_executable_path_seen_by_the_test() {
+    let project = ohm_own_library_project();
+    project.change_file(
+        "tests/cli.rs",
+        r#"
+            const BIN: &str = env!("CARGO_BIN_EXE_foo");
+            const _: () = assert!(!matches!(BIN.as_bytes(), b"placeholder:foo"));
+        "#,
+    );
+    ohm_own_library_cargo(&project, "test --no-run --test cli --test integration").run();
+    let output = ohm_own_library_cargo(
+        &project,
+        "check --test cli --test integration --keep-going -v --message-format=json",
+    )
+    .with_status(101)
+    .with_stdout_contains("[..]E0080[..]")
+    .run();
+    assert_ohm_metadata_only_check(&output, "cli");
+    assert_ohm_reused_test(&output, "integration");
+    assert_ohm_reused_library(&output, "foo");
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_tracks_binary_names_across_library_edits() {
+    if !ohm_compiler_supports_defaults() {
+        return;
+    }
+    let project = ohm_own_library_project();
+    project.change_file("src/lib.rs", "pub fn value() -> u32 { 1 }");
+    project.change_file(
+        "tests/cli.rs",
+        r#"const _: &str = env!("CARGO_BIN_EXE_foo");"#,
+    );
+    let check = || {
+        let mut cmd = project.cargo("-Zohm-defaults check --test cli");
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"]);
+        cmd
+    };
+    check().run();
+    project.change_file(
+        "Cargo.toml",
+        &format!(
+            "{}\n[[bin]]\nname = 'renamed'\npath = 'src/main.rs'\n",
+            project.read_file("Cargo.toml"),
+        ),
+    );
+    project.change_file("src/lib.rs", "pub fn value() -> u32 { 2 }");
+    check()
+        .with_status(101)
+        .with_stderr_contains("[..]CARGO_BIN_EXE_foo[..]not defined at compile time[..]")
+        .run();
 }
 
 #[cargo_test]
@@ -2640,6 +3012,26 @@ fn ohm_native_root_reuse_rechecks_source_dependencies_and_configuration() {
     }
 }
 
+/// Both a terminal root and a promoted dependency must resolve new module candidates.
+#[cargo_test]
+fn ohm_native_check_reuse_rejects_competing_module_paths() {
+    for (original, added, target) in [
+        ("src/data.rs", "src/data/mod.rs", "--lib"),
+        ("src/data/mod.rs", "src/data.rs", "--bin foo"),
+    ] {
+        let p = ohm_own_library_project();
+        p.change_file("src/lib.rs", "mod data; pub use data::value;");
+        p.change_file(original, "pub fn value() -> u32 { 42 }");
+        ohm_own_library_cargo(&p, &format!("build {target}")).run();
+
+        p.change_file(added, "");
+        ohm_own_library_cargo(&p, &format!("check {target}"))
+            .with_status(101)
+            .with_stderr_contains("[..]E0761[..]")
+            .run();
+    }
+}
+
 #[cargo_test]
 fn ohm_native_root_reuse_recovers_after_source_changes() {
     for (build, check, test) in [
@@ -2871,6 +3263,71 @@ fn ohm_own_library_reuse_revalidates_build_script_inputs() {
         .with_stderr_contains("[ERROR] own script environment changed")
         .run();
     assert_ohm_metadata_only_check(&output, "local");
+}
+
+#[cargo_test]
+fn ohm_reports_a_built_workspace_library_once_when_checking_it_and_its_dependent() {
+    let project = ohm_workspace_project();
+    project.change_file(
+        "local/src/lib.rs",
+        "pub fn value() -> u32 { dependency::value() }\nfn unused() {}",
+    );
+    project.change_file("local/src/main.rs", "fn main() { local::value(); }");
+    let local_events = |output: &cargo_test_support::RawOutput| {
+        std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| {
+                event["target"]["name"] == "local"
+                    && event["target"]["kind"] == serde_json::json!(["lib"])
+            })
+            .collect::<Vec<_>>()
+    };
+    for profile in ["--release", ""] {
+        let build = ohm_own_library_cargo(
+            &project,
+            &format!("build -p local --lib {profile} --message-format=json"),
+        )
+        .run();
+        let built = local_events(&build)
+            .into_iter()
+            .find(|event| event["reason"] == "compiler-artifact")
+            .unwrap();
+
+        for selection in [
+            "--workspace --lib",
+            "--workspace",
+            "--workspace",
+            "-p application",
+        ] {
+            let output = ohm_own_library_cargo(
+                &project,
+                &format!("check {selection} {profile} --message-format=json"),
+            )
+            .run();
+            let events = local_events(&output);
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["message"]["code"]["code"] == "dead_code")
+            );
+            let checked = events
+                .iter()
+                .find(|e| e["reason"] == "compiler-artifact")
+                .unwrap();
+            // The application refers to the native crate identity. A separate release
+            // check of local can produce incompatible metadata (E0460).
+            let files = checked["filenames"].as_array().unwrap();
+            assert_eq!(files.len(), 1);
+            assert!(
+                built["filenames"].as_array().unwrap().contains(&files[0]),
+                "{built} {checked}"
+            );
+            assert_ohm_reused_library(&output, "local");
+        }
+    }
 }
 
 #[cargo_test]
