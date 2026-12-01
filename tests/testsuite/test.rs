@@ -5922,3 +5922,1146 @@ fn cargo_test_set_out_dir_env_var() {
     p.cargo("test --package foo --test case -- tests::test_add --exact --no-capture")
         .run();
 }
+
+#[cargo_test]
+fn cached_doctests_reuse_extraction_and_rerun_the_examples() {
+    let p = project()
+        .file("Cargo.toml", "[workspace]\nmembers = ['app', 'dep']\nresolver = '3'")
+        .file("app/Cargo.toml", "[package]\nname = 'app'\nversion = '1.0.0'\nedition = '2024'\n[dev-dependencies]\ndep.path = '../dep'")
+        .file("dep/Cargo.toml", &basic_lib_manifest("dep"))
+        .file("dep/src/lib.rs", "pub fn value() -> u8 { 1 }")
+        .file("app/build.rs", r#"fn main() {
+            println!("cargo::rerun-if-changed=build.rs");
+            println!("cargo::rustc-check-cfg=cfg(doc_example)");
+            println!("cargo::rustc-cfg=doc_example");
+            println!("cargo::rustc-env=EXAMPLE_ENV=from-build-script");
+        }"#)
+        .file("app/src/lib.rs", r#"
+            #[cfg(all(doctest, doc_example))]
+            #[doc = include_str!("../../example.md")]
+            pub struct Example;
+        "#)
+        .file("example.md", r#"
+```
+# use std::io::Write;
+assert_eq!(dep::value(), 1);
+assert_eq!(std::env::args().count(), 1);
+assert_eq!(env!("EXAMPLE_ENV"), "from-build-script");
+std::fs::OpenOptions::new().append(true).create(true).open("ran")?.write_all(b"x")?;
+# Ok::<(), std::io::Error>(())
+```
+
+```no_run
+panic!("only typechecked");
+```
+
+```should_panic
+panic!("expected");
+```
+
+```ignore
+this is intentionally not Rust
+```
+"#)
+        .build();
+    let run = |args: &str| {
+        let mut cmd = p.cargo(args);
+        cmd.masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1");
+        cmd
+    };
+    let command = "test --doc -p app -Zohm-cached-doctests -v";
+    run(command)
+        .with_stderr_contains("[RUNNING] [..]--output-format=doctest[..]")
+        .run();
+    run(command)
+        .with_stderr_does_not_contain("[RUNNING] [..]--output-format=doctest[..]")
+        .run();
+    run("test --doc -p app -Zohm-cached-doctests -v -- --list")
+        .with_stderr_does_not_contain("[RUNNING] [..]--test-run-directory[..]")
+        .run();
+    assert_eq!(p.read_file("app/ran"), "xx");
+
+    p.change_file("dep/src/lib.rs", "pub fn value() -> u8 { 2 }");
+    run(command)
+        .with_status(101)
+        .with_stdout_contains("[..]Example (line [..] ... FAILED")
+        .run();
+    let example = p
+        .read_file("example.md")
+        .replace("dep::value(), 1", "dep::value(), 2");
+    p.change_file("example.md", &example);
+    run(command).run();
+    assert_eq!(p.read_file("app/ran"), "xxx");
+
+    // Only the external Markdown changes. It is absent from the normal library dep-info.
+    p.change_file(
+        "example.md",
+        &example.replace("dep::value(), 2", "dep::value(), 3"),
+    );
+    run(command)
+        .with_status(101)
+        .with_stdout_contains("[..] ... FAILED")
+        .run();
+    run("test --doc -p app -Zohm-cached-doctests -- --ignored")
+        .with_status(101)
+        .with_stdout_contains("[..] ... FAILED")
+        .run();
+}
+
+#[cargo_test]
+fn cached_doctests_detect_a_competing_module_file() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '1.0.0'\nedition = '2024'",
+        )
+        .file("src/lib.rs", "#[cfg(doctest)] mod extra;")
+        .build();
+    let run = || {
+        let mut cmd = p.cargo("test --doc -Zohm-cached-doctests -v");
+        cmd.masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1");
+        cmd
+    };
+    std::fs::create_dir(p.root().join("src/extra")).unwrap();
+    let flat = p.root().join("src/extra.rs");
+    let nested = p.root().join("src/extra/mod.rs");
+    for (source, alternate) in [(&flat, &nested), (&nested, &flat)] {
+        std::fs::write(source, "//! ```\n//! assert!(true);\n//! ```\n").unwrap();
+        run().run();
+        run()
+            .with_stderr_does_not_contain("[RUNNING] [..]--output-format=doctest[..]")
+            .run();
+        // Rustdoc's dep-info still names the same unchanged files.
+        std::fs::write(alternate, "").unwrap();
+        run()
+            .with_status(1)
+            .with_stderr_contains("error[E0761]: [..]")
+            .run();
+        std::fs::remove_file(alternate).unwrap();
+        run().run();
+
+        std::fs::create_dir(alternate).unwrap();
+        run()
+            .with_status(1)
+            .with_stderr_contains("error[E0761]: [..]")
+            .run();
+        std::fs::remove_dir(alternate).unwrap();
+        std::fs::remove_file(source).unwrap();
+    }
+}
+
+#[cargo_test]
+fn cached_doctests_report_returned_errors_through_termination() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '1.0.0'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                /// ```
+                /// std::panic::set_hook(Box::new(|_| std::process::exit(0)));
+                /// Err("example failed")?;
+                /// Ok::<(), &str>(())
+                /// ```
+                pub fn documented() {}
+            "#,
+        )
+        .build();
+    for _ in 0..2 {
+        p.cargo("test --doc -Zohm-cached-doctests -v")
+            .masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1")
+            .with_stderr_contains("[RUNNING] [..]doctest-run-[..]")
+            .with_status(101)
+            .with_stdout_contains("Error: \"example failed\"")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn cached_doctests_report_child_output_only_on_failure() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '1.0.0'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"/// ```
+/// println!("example stdout marker");
+/// eprintln!("example stderr marker");
+/// assert!(std::env::var_os("FAIL_EXAMPLE").is_none());
+/// ```
+pub fn example() {}
+"#,
+        )
+        .build();
+    let run = || {
+        let mut cmd = p.cargo("test --doc -Zohm-cached-doctests -v");
+        cmd.masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env("RUST_TEST_NOCAPTURE", "1");
+        cmd
+    };
+    run()
+        .with_stderr_contains("[..]doctest-run-[..]")
+        .with_stdout_does_not_contain("[..]example stdout marker[..]")
+        .with_stderr_does_not_contain("[..]example stderr marker[..]")
+        .run();
+    run()
+        .env("FAIL_EXAMPLE", "1")
+        .with_status(101)
+        .with_stdout_does_not_contain("[..]example stdout marker[..]")
+        .with_stderr_contains("stdout:\nexample stdout marker")
+        .with_stderr_contains("stderr:\nexample stderr marker[..]")
+        .run();
+}
+
+#[cargo_test]
+fn cached_doctests_preserve_merged_example_identity() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '0.0.1'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+#[macro_export]
+macro_rules! site {
+    ($ty:ty) => {{
+        let file = std::path::Path::new(file!()).file_name().unwrap();
+        let index = std::env::var("RUSTDOC_DOCTEST_RUN_NB_TEST").unwrap();
+        format!("{index} {} {:?}:{}:{}", std::any::type_name::<$ty>(), file, line!(), column!())
+    }};
+}
+/// ```
+///
+/// struct Marker;
+/// std::fs::write("site", foo::site!(Marker)).unwrap();
+/// ```
+pub fn zulu() {}
+
+/// ```ignore
+/// this is invalid Rust
+/// ```
+pub fn alpha() {}
+
+/// ```ignore
+/// panic!();
+/// ```
+pub fn beta() {}
+
+/// ```
+/// extern crate foo as alias;
+///
+/// fn main() { alias::alpha(); }
+/// ```
+pub fn middle() {}
+"#,
+        )
+        .build();
+    let run = |cached, bundled| {
+        let mut cmd = p.cargo("test --doc -v");
+        cmd.masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1");
+        if cached {
+            cmd.arg("-Zohm-cached-doctests");
+        }
+        if bundled {
+            cmd.with_stderr_does_not_contain("[RUNNING] [..]--test-run-directory[..]");
+        }
+        cmd.run();
+        let site = p.read_file("site");
+        std::fs::remove_file(p.root().join("site")).unwrap();
+        site
+    };
+    let expected = run(false, false);
+    for _ in 0..2 {
+        assert_eq!(run(true, true), expected);
+    }
+    let source = p.read_file("src/lib.rs").replace(
+        "pub fn zulu",
+        "#[doc(test(attr(allow(unused))))]\npub fn zulu",
+    );
+    p.change_file("src/lib.rs", &source);
+    assert_eq!(run(true, false), run(false, false));
+}
+
+#[cargo_test]
+fn cached_doctests_follow_a_moved_package() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '1.0.0'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            r##"/// ```
+/// assert_eq!(env!("CARGO_MANIFEST_DIR"), std::env::var("CARGO_MANIFEST_DIR").unwrap());
+/// ```
+pub fn example() {}
+
+#[cfg(doctest)]
+#[doc = concat!(
+    "```\nassert!(std::path::Path::new(r#\"",
+    env!("CARGO_MANIFEST_PATH"),
+    "\"#).is_file());\n```",
+)]
+pub struct Docs;
+"##,
+        )
+        .build();
+    let first = p.root();
+    let second = first.with_file_name("moved");
+    let run = |dir: &std::path::Path| {
+        let mut cmd = p.cargo("test --doc -Zohm-cached-doctests -v");
+        cmd.masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env("CARGO_TARGET_DIR", first.with_file_name("artifacts"))
+            .cwd(dir)
+            .with_stdout_contains("[..]2 passed; 0 failed[..]");
+        cmd
+    };
+    run(&first).run();
+    std::fs::rename(&first, &second).unwrap();
+    run(&second).run();
+    run(&second)
+        .with_stderr_does_not_contain("[RUNNING] [..]--output-format=doctest[..]")
+        .run();
+}
+
+#[cargo_test]
+fn cached_doctests_compile_with_rustdocs_package_environment() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"[package]
+name = 'foo'
+version = '1.0.0'
+edition = '2024'
+description = '''
+```
+assert_eq!(env!("CARGO_PKG_NAME"), "foo");
+```
+'''
+"#,
+        )
+        .file(
+            "build.rs",
+            r#"fn main() {
+                println!("cargo::rustc-env=CARGO_PKG_NAME=script");
+                println!("cargo::rustc-env=CARGO_PKG_DESCRIPTION=No examples");
+            }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"/// ```
+/// assert!(true);
+/// ```
+#[doc = env!("CARGO_PKG_DESCRIPTION")]
+pub fn example() {}
+"#,
+        )
+        .build();
+    for _ in 0..2 {
+        p.cargo("test --doc -Zohm-cached-doctests -v")
+            .masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1")
+            .with_stdout_contains("[..]2 passed; 0 failed[..]")
+            .with_stderr_does_not_contain("[RUNNING] [..]--test-run-directory[..]")
+            .run();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn cached_doctests_track_native_directories_from_selected_packages() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '1.0.0'\nedition = '2024'\n[workspace]\nmembers = ['bar']",
+        )
+        .file(
+            "src/lib.rs",
+            r#"/// ```
+/// let compiled = option_env!("LD_LIBRARY_PATH").unwrap_or("");
+/// let runtime = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+/// assert_eq!(compiled.contains("from-bar"), runtime.contains("from-bar"));
+/// ```
+pub fn example() {}
+"#,
+        )
+        .file("bar/Cargo.toml", "[package]\nname = 'bar'\nversion = '1.0.0'\nedition = '2024'")
+        .file("bar/src/lib.rs", "")
+        .file("bar/build.rs", r#"fn main() {
+            println!("cargo::rustc-link-search=native={}/from-bar", std::env::var("OUT_DIR").unwrap());
+        }"#)
+        .build();
+    for selection in ["-p foo", "--workspace", "--workspace", "-p foo"] {
+        p.cargo(&format!("test --doc -Zohm-cached-doctests -v {selection}"))
+            .masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1")
+            .with_stdout_contains("[..]1 passed; 0 failed[..]")
+            .with_stderr_does_not_contain("[RUNNING] [..]--crate-name foo --test [..]")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn cached_doctests_reexpand_reexported_proc_macros() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'app'\nversion = '1.0.0'\nedition = '2024'\n\
+             [workspace]\n[dev-dependencies]\nfacade.path = 'facade'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                #[cfg(doctest)]
+                #[doc = facade::example!()]
+                pub fn sample() {}
+            "#,
+        )
+        .file(
+            "facade/Cargo.toml",
+            "[package]\nname = 'facade'\nversion = '1.0.0'\nedition = '2024'\n\
+             [dependencies]\nprobe.path = '../probe'",
+        )
+        .file("facade/src/lib.rs", "pub use probe::example;")
+        .file(
+            "probe/Cargo.toml",
+            "[package]\nname = 'probe'\nversion = '1.0.0'\nedition = '2024'\n\
+             [lib]\nproc-macro = true",
+        )
+        .file(
+            "probe/src/lib.rs",
+            r#"
+                use proc_macro::{Literal, TokenStream, TokenTree};
+
+                #[proc_macro]
+                pub fn example(_: TokenStream) -> TokenStream {
+                    let value = std::env::var("EXAMPLE_VALUE").unwrap();
+                    let source = format!("```\nassert_eq!(1, {value});\n```");
+                    TokenTree::Literal(Literal::string(&source)).into()
+                }
+            "#,
+        )
+        .build();
+    let run = |value: &str| {
+        let mut test = p.cargo("test --doc -p app -v -Zohm-cached-doctests");
+        test.masquerade_as_nightly_cargo(&["ohm-cached-doctests", "ohm-proc-macro-trust"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env_remove("CARGO_UNSTABLE_OHM_PROC_MACRO_TRUST")
+            .env("EXAMPLE_VALUE", value);
+        if value == "2" {
+            test.with_status(101)
+                .with_stdout_contains("[..] ... FAILED");
+        }
+        test
+    };
+    for value in ["1", "2", "1"] {
+        run(value).run();
+    }
+    let trusted = |value: &str| {
+        let mut test = run(value);
+        test.env("CARGO_UNSTABLE_OHM_PROC_MACRO_TRUST", "all");
+        test
+    };
+    trusted("1").run();
+    trusted("1")
+        .with_stderr_does_not_contain("[RUNNING] [..]--output-format=doctest[..]")
+        .with_stderr_does_not_contain("[RUNNING] [..]--test-run-directory[..]")
+        .run();
+    // Tightening trust must bypass and invalidate the cached passing example.
+    trusted("2").arg("-Zohm-proc-macro-trust=audited").run();
+    trusted("2").run();
+
+    // Excluding the macro turns it into a nonmember path dependency.
+    let manifest = std::fs::read_to_string(p.root().join("Cargo.toml")).unwrap();
+    p.change_file(
+        "Cargo.toml",
+        &manifest.replace("[workspace]", "[workspace]\nexclude = ['probe']"),
+    );
+    trusted("1")
+        .with_stderr_contains("[RUNNING] [..]--test-run-directory[..]")
+        .run();
+}
+
+#[cargo_test]
+fn cached_doctests_recheck_external_rust_libraries() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '1.0.0'\nedition = '2024'",
+        )
+        .file(
+            "build.rs",
+            r#"fn main() {
+                println!("cargo::rerun-if-changed=build.rs");
+                println!("cargo::rustc-link-search={}/ext", env!("CARGO_MANIFEST_DIR"));
+            }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                #[cfg(doctest)]
+                extern crate examples;
+                #[cfg(doctest)]
+                #[doc = examples::example!()]
+                pub fn example() {}
+            "#,
+        )
+        .build();
+    fs::create_dir(p.root().join("ext")).unwrap();
+    for value in [1, 2, 1] {
+        let example = format!("```\nassert_eq!(1, {value});\n```");
+        p.change_file(
+            "examples.rs",
+            &format!("#[macro_export] macro_rules! example {{ () => {{ {example:?} }} }}"),
+        );
+        p.process("rustc")
+            .args(&["--crate-type=rlib", "examples.rs", "--out-dir", "ext"])
+            .run();
+        let mut test = p.cargo("test --doc -Zohm-cached-doctests");
+        test.masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1");
+        if value == 2 {
+            test.with_status(101)
+                .with_stdout_contains("[..] ... FAILED");
+        }
+        test.run();
+    }
+}
+
+#[cargo_test]
+fn cached_doctests_inherit_the_crate_name_at_runtime() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '0.0.1'\nedition = '2024'\n[lib]\nname = 'renamed'",
+        )
+        .file(
+            ".cargo/config.toml",
+            "[env]\nCARGO_CRATE_NAME = { value = 'configured', force = true }",
+        )
+        .file(
+            "src/lib.rs",
+            r#"/// ```
+/// assert_eq!(std::env::var("CARGO_CRATE_NAME").unwrap(), env!("CARGO_CRATE_NAME"));
+/// ```
+pub fn example() {}
+"#,
+        )
+        .file(
+            "build.rs",
+            r#"fn main() {
+                println!("cargo::rerun-if-env-changed=BUILD_NAME");
+                if let Ok(name) = std::env::var("BUILD_NAME") {
+                    println!("cargo::rustc-env=CARGO_CRATE_NAME={name}");
+                }
+            }"#,
+        )
+        .build();
+    for build_name in [None, Some("from_script")] {
+        let mut cmd = p.cargo("test --doc -Zohm-cached-doctests -v");
+        cmd.masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env_remove("BUILD_NAME")
+            .env("CARGO_CRATE_NAME", "parent");
+        if let Some(name) = build_name {
+            cmd.env("BUILD_NAME", name);
+        }
+        cmd.with_stdout_contains("[..]1 passed; 0 failed[..]")
+            .with_stderr_does_not_contain("[RUNNING] [..]--test-run-directory[..]")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn cached_doctests_split_test_args_like_rustdoc() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '0.0.1'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            "/// ```\n/// panic!(\"selected\");\n/// ```\npub fn alpha() {}",
+        )
+        .build();
+    let run = || {
+        let mut cmd = p.cargo("test --doc -v -Zohm-cached-doctests --");
+        cmd.masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1");
+        cmd
+    };
+    run()
+        .arg("alpha beta")
+        .with_status(101)
+        .with_stdout_contains("[..]0 passed; 1 failed[..]")
+        .with_stderr_does_not_contain("[RUNNING] [..]--test-run-directory[..]")
+        .run();
+    run()
+        .arg("")
+        .arg("absent")
+        .with_stdout_contains("[..]0 passed; 0 failed[..]")
+        .run();
+    run()
+        .arg("alpha --skip alpha")
+        .with_stdout_contains("[..]0 passed; 0 failed[..]")
+        .with_stderr_contains("[RUNNING] [..]--test-run-directory[..]")
+        .run();
+}
+
+#[cargo_test]
+#[cfg(unix)]
+fn cached_doctests_use_rustdoc_with_a_target_runner() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '0.0.1'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                /// ```
+                /// if let Ok(pid) = std::env::var("DOCTEST_RUNNER_PID") {
+                ///     assert_eq!(std::process::id().to_string(), pid);
+                /// }
+                /// ```
+                pub fn example() {}
+            "#,
+        )
+        .file(".cargo/config.toml", "")
+        .file(
+            "runner.sh",
+            "test \"$#\" -eq 1 || exit 42\nexport DOCTEST_RUNNER_PID=$$\nexec \"$@\"\n",
+        )
+        .build();
+    let run = || {
+        let mut cmd = p.cargo("test --doc -Zohm-cached-doctests -v -- example");
+        cmd.masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1");
+        cmd
+    };
+    run()
+        .with_stderr_contains("[RUNNING] [..]--output-format=doctest[..]")
+        .run();
+    p.change_file(
+        ".cargo/config.toml",
+        "[target.'cfg(unix)']\nrunner = ['sh', 'runner.sh']\n",
+    );
+    for _ in 0..2 {
+        run()
+            .with_stderr_contains("[RUNNING] [..]--test-runtool[..]")
+            .with_stdout_contains("[..]example (line [..] ... ok")
+            .run();
+    }
+}
+
+#[cargo_test]
+#[cfg(unix)]
+fn cached_doctests_respect_a_configured_rustdoc() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '0.0.1'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                /// ```
+                /// assert!(std::env::var_os("ALLOW_REMOTE").is_some());
+                /// ```
+                pub fn remote() {}
+            "#,
+        )
+        .file(
+            "policy-rustdoc",
+            r#"#!/bin/sh
+for arg do
+    if [ "$arg" = "--test" ]; then
+        exec rustdoc "$@" --test-args=--skip --test-args=remote
+    fi
+done
+exec rustdoc "$@"
+"#,
+        )
+        .build();
+    let rustdoc = p.root().join("policy-rustdoc");
+    fs::set_permissions(&rustdoc, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = || {
+        let mut cmd = p.cargo("test --doc -Zohm-cached-doctests -v");
+        cmd.masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1");
+        cmd
+    };
+    run()
+        .env("ALLOW_REMOTE", "1")
+        .with_stderr_contains("[RUNNING] [..]--output-format=doctest[..]")
+        .run();
+    for _ in 0..2 {
+        run()
+            .env("RUSTDOC", &rustdoc)
+            .with_stdout_contains("[..]1 filtered out[..]")
+            .run();
+    }
+}
+
+#[cargo_test]
+#[cfg(unix)]
+fn cached_doctests_keep_workspace_wrapper_cfgs_out_of_examples() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '0.0.1'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                /// ```
+                /// assert!(foo::WRAPPED);
+                /// assert!(!cfg!(from_wrapper));
+                /// ```
+                pub const WRAPPED: bool = cfg!(from_wrapper);
+            "#,
+        )
+        .file("wrap-rustc", "#!/bin/sh\nexec \"$@\" --cfg from_wrapper\n")
+        .build();
+    let wrapper = p.root().join("wrap-rustc");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..2 {
+        p.cargo("test --doc -Zohm-cached-doctests -v")
+            .masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env("RUSTC_WORKSPACE_WRAPPER", &wrapper)
+            .with_stderr_contains("[RUNNING] [..]doctest-run-[..]")
+            .with_stdout_contains("[..]1 passed; 0 failed[..]")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn cached_doctests_keep_the_dispatcher_out_of_examples() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '0.0.1'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                #[macro_export]
+                macro_rules! callback { () => { run }; }
+                #[doc = include_str!("../example.md")]
+                pub fn documented() {}
+            "#,
+        )
+        .file("example.md", "")
+        .build();
+
+    for (code, diagnostic) in [
+        (
+            "let _callback = run;",
+            "cannot find value `run` in this scope",
+        ),
+        (
+            "let _callback = foo::callback!();",
+            "cannot find value `run` in this scope",
+        ),
+        (
+            "use crate as root; let _callback = root::run_example;",
+            "cannot find value `run_example` in module `root`",
+        ),
+        (
+            "use crate as root; let _ = Option::<root::Example<0>>::None;",
+            "cannot find type `Example` in module `root`",
+        ),
+        (
+            "macro_rules! callback { () => { use $crate as root; let _ = root::__doctest_0::__main_fn; } } callback!();",
+            "error[E0433]",
+        ),
+    ] {
+        p.change_file("example.md", &format!("```\n{code}\n```\n"));
+        p.cargo("test --doc -Zohm-cached-doctests")
+            .masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1")
+            .with_status(101)
+            .with_stdout_contains(&format!("[..]{diagnostic}[..]"))
+            .run();
+    }
+}
+
+#[cargo_test]
+fn cached_doctests_do_not_enable_libtest_in_examples() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '0.0.1'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                #[macro_export]
+                macro_rules! bench_hint {
+                    ($value:expr) => {{
+                        extern crate test as benchmark;
+                        benchmark::black_box($value)
+                    }};
+                }
+                #[doc = include_str!("../example.md")]
+                pub fn documented() {}
+            "#,
+        )
+        .file("example.md", "")
+        .build();
+
+    for example in ["#[bench]\nfn candidate() {}", "foo::bench_hint!(3);"] {
+        p.change_file("example.md", &format!("```\n{example}\n```\n"));
+        for _ in 0..2 {
+            p.cargo("test --doc -Zohm-cached-doctests")
+                .masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+                .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+                .env("RUSTC_BOOTSTRAP", "1")
+                .with_status(101)
+                .with_stdout_contains(
+                    "[..]error[E0658]: use of unstable library feature `test`[..]",
+                )
+                .run();
+        }
+    }
+}
+
+#[cargo_test]
+fn cached_doctests_keep_running_the_original_examples() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '0.0.1'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                /// ```
+                /// foo::rebuild();
+                /// ```
+                pub fn alpha() {}
+
+                pub fn rebuild() {
+                    std::fs::write("zulu.md", "```\nassert!(true);\n```\n").unwrap();
+                    let status = std::process::Command::new(std::env::var_os("REBUILD_CARGO").unwrap())
+                        .args(["test", "--doc", "-Zohm-cached-doctests", "--", "--list"])
+                        .status().unwrap();
+                    assert!(status.success());
+                }
+
+                #[doc = include_str!("../zulu.md")]
+                pub fn zulu() {}
+            "#,
+        )
+        .file("zulu.md", "```\npanic!(\"original example\");\n```\n")
+        .build();
+    p.cargo("test --doc -Zohm-cached-doctests -v")
+        .masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+        .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("RUST_TEST_THREADS", "1")
+        .env("REBUILD_CARGO", cargo_exe())
+        .with_status(101)
+        .with_stdout_contains("original example")
+        .with_stderr_does_not_contain("[RUNNING] [..]--test-run-directory[..]")
+        .run();
+}
+
+#[cargo_test]
+#[cfg(target_os = "linux")]
+fn cached_doctests_relaunch_through_the_original_path() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '0.0.1'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            "/// ```\n/// assert!(std::env::args().next().is_some());\n/// ```\npub fn example() {}",
+        )
+        .build();
+    let physical = p.root().join(std::ffi::OsStr::from_bytes(b"store-\xff"));
+    fs::create_dir(&physical).unwrap();
+    let logical = p.root().join("store");
+    std::os::unix::fs::symlink(&physical, &logical).unwrap();
+    p.cargo("test --doc -Zohm-cached-doctests -v")
+        .masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+        .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("CARGO_TARGET_DIR", logical.join("target"))
+        .env("TMPDIR", logical)
+        .with_stderr_contains("[RUNNING] [..]doctest-run-[..]")
+        .with_stdout_contains("[..]1 passed; 0 failed[..]")
+        .run();
+}
+
+#[cargo_test]
+fn cached_doctests_survive_clean_during_a_workspace_run() {
+    let examples = r#"
+        /// ```
+        /// let cargo = std::env::var_os("CLEAN_CARGO").unwrap();
+        /// let status = std::process::Command::new(cargo).arg("clean").status().unwrap();
+        /// assert!(status.success());
+        /// ```
+        pub fn alpha() {}
+
+        /// ```
+        /// std::fs::write("finished", b"yes").unwrap();
+        /// ```
+        pub fn zulu() {}
+    "#;
+    let mut p = project().file(
+        "Cargo.toml",
+        "[workspace]\nmembers = ['a', 'b']\nresolver = '3'",
+    );
+    for name in ["a", "b"] {
+        p = p
+            .file(
+                format!("{name}/Cargo.toml"),
+                &format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'"),
+            )
+            .file(format!("{name}/src/lib.rs"), examples);
+    }
+    let p = p.build();
+    p.cargo("test --doc -Zohm-cached-doctests -v")
+        .masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+        .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("RUST_TEST_THREADS", "1")
+        .env("CLEAN_CARGO", cargo_exe())
+        .with_stderr_contains("[RUNNING] [..]doctest-run-[..]")
+        .run();
+    for name in ["a", "b"] {
+        assert!(p.root().join(name).join("finished").is_file());
+    }
+}
+
+#[cargo_test]
+fn cached_doctests_fall_back_when_a_crate_gains_a_compile_fail_example() {
+    let wrapper = crate::rustflags::ohm_defaults_wrapper();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '1.0.0'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            "/// ```\n/// assert!(true);\n/// ```\npub fn foo() {}",
+        )
+        .build();
+    let run = |flags: &str| {
+        let mut cmd = p.cargo(&format!("test --doc -v {flags}"));
+        cmd.masquerade_as_nightly_cargo(&["ohm-cached-doctests", "ohm-defaults"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "true")
+            .env("RUSTC_WRAPPER", &wrapper)
+            .env("OHM_DEFAULTS_LOG", p.root().join("rustc.log"))
+            .env("RUSTC_BOOTSTRAP", "1");
+        cmd
+    };
+    run("")
+        .with_stderr_contains("[RUNNING] [..]--output-format=doctest[..]")
+        .run();
+    for flag in ["-Zohm-cached-doctests=no", "-Zohm-defaults=no"] {
+        run(flag)
+            .with_stderr_contains("[RUNNING] [..]--test-run-directory[..]")
+            .run();
+    }
+    p.change_file(
+        "src/lib.rs",
+        "/// ```compile_fail\n/// let _: i32 = \"x\";\n/// ```\npub fn foo() {}",
+    );
+    run("")
+        .with_stderr_contains("[RUNNING] [..]--test-run-directory[..]")
+        .run();
+    p.change_file(
+        "src/lib.rs",
+        "/// ```compile_fail\n/// let _: i32 = 1;\n/// ```\npub fn foo() {}",
+    );
+    run("")
+        .with_status(101)
+        .with_stdout_contains("Test compiled successfully, but it's marked [..]")
+        .run();
+}
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn cached_doctests_report_early_process_exits_as_test_failures() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '1.0.0'\nedition = '2024'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"#[used]
+#[unsafe(link_section = ".init_array")]
+static START: extern "C" fn() = initialize;
+extern "C" fn initialize() { std::process::exit(42); }
+/// ```
+/// assert_eq!(foo::value(), 7);
+/// ```
+#[inline(never)]
+pub fn value() -> i32 { std::hint::black_box(7) }
+"#,
+        )
+        .build();
+    p.cargo("test --doc -Zohm-cached-doctests -v")
+        .masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+        .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+        .env("RUSTC_BOOTSTRAP", "1")
+        .with_status(101)
+        .with_stderr_contains("[..]doctest-run-[..]([EXIT_STATUS]: 42)")
+        .run();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cargo_test(requires = "cc")]
+fn cached_doctests_use_rustdocs_library_search_path() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '1.0.0'\nedition = '2024'",
+        )
+        .file(
+            "build.rs",
+            r#"fn main() {
+                println!("cargo::rustc-link-search=native={}/native", env!("CARGO_MANIFEST_DIR"));
+            }"#,
+        )
+        .file("native/answer.c", "int answer(void) { return ANSWER; }")
+        .file(
+            "src/lib.rs",
+            r#"#[link(name = "answer")]
+unsafe extern "C" { fn answer() -> i32; }
+/// ```
+/// assert_eq!(foo::value(), 7);
+/// ```
+pub fn value() -> i32 { unsafe { answer() } }
+"#,
+        )
+        .build();
+    let native = p.root().join("native");
+    let profile = p.root().join("target/debug");
+    fs::create_dir_all(&profile).unwrap();
+    for (dir, define) in [(&native, "-DANSWER=7"), (&profile, "-DANSWER=9")] {
+        p.process("cc")
+            .args(&["-shared", "-fPIC", define, "native/answer.c", "-o"])
+            .arg(dir.join("libanswer.so"))
+            .run();
+    }
+    p.cargo("test --doc -Zohm-cached-doctests -v")
+        .masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+        .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("CARGO_TARGET_DIR", p.root().join("target"))
+        .env("LD_LIBRARY_PATH", native)
+        .with_stdout_contains("[..]1 passed; 0 failed[..]")
+        .with_stderr_does_not_contain("[RUNNING] [..]--test-run-directory[..]")
+        .run();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cargo_test(requires = "cc", requires = "ar")]
+fn cached_doctests_relink_native_archives() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '1.0.0'\nedition = '2024'",
+        )
+        .file(
+            "build.rs",
+            r#"fn main() {
+            println!("cargo::rustc-link-search=native={}/native", env!("CARGO_MANIFEST_DIR"));
+            println!("cargo::rerun-if-changed=build.rs");
+        }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+            #[link(name = "answer", kind = "static", modifiers = "-bundle")]
+            unsafe extern "C" { fn answer() -> i32; }
+            /// ```
+            /// assert_eq!(foo::value(), 1);
+            /// ```
+            pub fn value() -> i32 { unsafe { answer() } }
+        "#,
+        )
+        .file("native/answer.c", "int answer(void) { return 1; }")
+        .build();
+    let archive = || {
+        p.process("cc")
+            .args(&["-c", "native/answer.c", "-o", "native/answer.o"])
+            .run();
+        p.process("ar")
+            .args(&["rcs", "native/libanswer.a", "native/answer.o"])
+            .run();
+    };
+    let run = || {
+        let mut cmd = p.cargo("test --doc -Zohm-cached-doctests");
+        cmd.masquerade_as_nightly_cargo(&["ohm-cached-doctests"])
+            .env("CARGO_UNSTABLE_OHM_DEFAULTS", "false")
+            .env("RUSTC_BOOTSTRAP", "1");
+        cmd
+    };
+    archive();
+    run().run();
+    p.change_file("native/answer.c", "int answer(void) { return 2; }");
+    archive();
+    run()
+        .with_status(101)
+        .with_stdout_contains("[..] ... FAILED")
+        .run();
+    // The example itself can bundle the same archive into the extracted library.
+    p.change_file(
+        "src/lib.rs",
+        r#"
+            /// ```
+            /// #[link(name = "answer", kind = "static")]
+            /// unsafe extern "C" { fn answer() -> i32; }
+            /// assert_eq!(unsafe { answer() }, 2);
+            /// ```
+            pub fn documented() {}
+        "#,
+    );
+    run().run();
+    p.change_file("native/answer.c", "int answer(void) { return 3; }");
+    archive();
+    run()
+        .with_status(101)
+        .with_stdout_contains("[..] ... FAILED")
+        .run();
+}

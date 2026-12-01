@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cargo_platform::CfgExpr;
-use cargo_util::paths;
+use cargo_util::{ProcessBuilder, paths};
 use tracing::debug;
 
 use super::{BuildContext, BuildRunner, CompileKind, FileFlavor, Layout};
@@ -1456,6 +1456,20 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                 // outputs.
                 vec![]
             }
+            CompileMode::Doctest if crate::compiler::cached_doctests::enabled(bcx, unit) => {
+                let name = format!(
+                    "{}-{}{}",
+                    unit.target.crate_name(),
+                    self.metadata(unit).unit_id(),
+                    std::env::consts::EXE_SUFFIX
+                );
+                vec![OutputFile {
+                    path: self.deps_dir(unit).join(name),
+                    hardlink: None,
+                    export_path: None,
+                    flavor: FileFlavor::Normal,
+                }]
+            }
             CompileMode::Doctest => {
                 // Doctests are built in a temporary directory and then
                 // deleted. There is the `--persist-doctests` unstable flag,
@@ -2230,6 +2244,36 @@ fn compiler_has_verified_toolchain_identity(
         .is_ok_and(|expected| expected == compiler)
 }
 
+/// A custom rustdoc must receive the ordinary `--test` invocation to apply its own test policy.
+pub(in crate::compiler) fn uses_toolchain_rustdoc(bcx: &BuildContext<'_, '_>) -> bool {
+    let Ok(rustdoc) = bcx.gctx.rustdoc() else {
+        return false;
+    };
+    if cfg!(windows) && !rustdoc.is_absolute() {
+        return false;
+    }
+    let mut command = ProcessBuilder::new(rustdoc);
+    if crate::compiler::apply_env_config(bcx.gctx, &mut command).is_err() {
+        return false;
+    }
+    resolve_effective_executable(rustdoc, command.get_env("PATH").as_deref())
+        .ok()
+        .flatten()
+        .is_some_and(|actual| {
+            same_file::is_same_file(actual, toolchain_rustdoc(bcx)).unwrap_or(false)
+        })
+}
+
+/// Installed rustdoc for the sysroot reported by the host compiler.
+fn toolchain_rustdoc(bcx: &BuildContext<'_, '_>) -> PathBuf {
+    bcx.target_data
+        .info(CompileKind::Host)
+        .sysroot
+        .join("bin")
+        .join("rustdoc")
+        .with_extension(std::env::consts::EXE_EXTENSION)
+}
+
 /// Accepts the selected toolchain's rustdoc, its exact missing path, or an authenticated proxy.
 ///
 /// Build scripts can execute `RUSTDOC` without tracking the wrapper's private inputs.
@@ -2241,14 +2285,7 @@ fn rustdoc_has_verified_toolchain_identity(
     if cfg!(windows) && !rustdoc.is_absolute() {
         return false;
     }
-    let expected = build_runner
-        .bcx
-        .target_data
-        .info(CompileKind::Host)
-        .sysroot
-        .join("bin")
-        .join("rustdoc")
-        .with_extension(std::env::consts::EXE_EXTENSION);
+    let expected = toolchain_rustdoc(build_runner.bcx);
 
     match expected.canonicalize() {
         Ok(expected) => resolve_effective_executable(rustdoc, executable_search_path)
@@ -2884,7 +2921,10 @@ fn use_extra_filename(bcx: &BuildContext<'_, '_>, unit: &Unit) -> bool {
 
 /// Returns whether or not this unit should use a hash in the pkg_dir to make it unique.
 fn use_pkg_dir(bcx: &BuildContext<'_, '_>, unit: &Unit) -> bool {
-    if unit.mode.is_doc_test() || unit.mode.is_doc() {
+    if unit.mode.is_doc_test() {
+        return crate::compiler::cached_doctests::enabled(bcx, unit);
+    }
+    if unit.mode.is_doc() {
         // Doc tests do not have metadata.
         return false;
     }

@@ -42,6 +42,8 @@ impl ToolKind {
 
 /// Structure with enough information to run `rustdoc --test`.
 pub struct Doctest {
+    /// Cargo-built executable for mergeable examples, when available.
+    pub executable: Option<PathBuf>,
     /// What's being doctested
     pub unit: Unit,
     /// Arguments needed to pass to rustdoc to run this test.
@@ -117,6 +119,9 @@ pub struct Compilation<'gctx> {
 
     /// Libraries to test with rustdoc.
     pub to_doc_test: Vec<Doctest>,
+
+    /// Owns the executable snapshots in `to_doc_test` until testing finishes.
+    doctest_run_dirs: Vec<tempfile::TempDir>,
 
     /// Rustdoc fingerprint files to determine whether we need to run `rustdoc --read-doc-meta-dir`.
     ///
@@ -220,6 +225,7 @@ impl<'gctx> Compilation<'gctx> {
             root_crate_names: Vec::new(),
             extra_env: HashMap::default(),
             to_doc_test: Vec::new(),
+            doctest_run_dirs: Vec::new(),
             rustdoc_fingerprints: None,
             rustdocflags,
             gctx: bcx.gctx,
@@ -238,6 +244,42 @@ impl<'gctx> Compilation<'gctx> {
             lint_warning_count: 0,
             ready_tests: None,
         })
+    }
+
+    /// Records a doctest while the build locks still protect its cached harness.
+    /// Each harness reopens itself for every example, so it needs a path that
+    /// survives a rebuild or clean during this or an earlier package's tests.
+    pub(super) fn add_doctest(&mut self, mut test: Doctest) -> CargoResult<()> {
+        if let Some(source) = &test.executable {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("doctest-run-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let snapshot_in = |parent: &Path| -> CargoResult<_> {
+                let dir = builder.tempdir_in(parent)?;
+                let path = dir
+                    .path()
+                    .join(format!("rust_out{}", std::env::consts::EXE_SUFFIX));
+                // The libtest driver reads argv[0] through std::env::args().
+                anyhow::ensure!(path.to_str().is_some(), "non-UTF-8 doctest path: {path:?}");
+                paths::link_or_copy(source, &path)?;
+                #[cfg(unix)]
+                rustix::fs::access(&path, rustix::fs::Access::EXEC_OK)?;
+                Ok((dir, path))
+            };
+            // Use the system temp directory like rustdoc. A warm cache can still
+            // run with an unusable TMPDIR, including one on a noexec mount.
+            let (dir, path) = snapshot_in(&std::env::temp_dir())
+                .or_else(|_| snapshot_in(self.gctx.home().as_path_unlocked()))
+                .or_else(|_| snapshot_in(source.parent().unwrap()))?;
+            self.doctest_run_dirs.push(dir);
+            test.executable = Some(path);
+        }
+        self.to_doc_test.push(test);
+        Ok(())
     }
 
     /// Acquires protection once the context is known, before inspecting its artifacts.
@@ -300,8 +342,7 @@ impl<'gctx> Compilation<'gctx> {
         if self.gctx.extra_verbose() {
             rustdoc.display_env_vars();
         }
-        let cmd = fill_rustc_tool_env(rustdoc, unit);
-        let mut cmd = self.fill_env(cmd, &unit.pkg, script_metas, unit.kind, ToolKind::Rustdoc)?;
+        let mut cmd = self.configure_rustdoc_env(rustdoc, unit, script_metas)?;
         cmd.retry_with_argfile(true);
         unit.target.edition().cmd_edition_arg(&mut cmd);
 
@@ -310,6 +351,17 @@ impl<'gctx> Compilation<'gctx> {
         }
 
         Ok(cmd)
+    }
+
+    /// Sets the environment inherited by rustdoc and by the examples it launches.
+    fn configure_rustdoc_env(
+        &self,
+        builder: ProcessBuilder,
+        unit: &Unit,
+        script_metas: Option<&Vec<UnitHash>>,
+    ) -> CargoResult<ProcessBuilder> {
+        let cmd = fill_rustc_tool_env(builder, unit);
+        self.fill_env(cmd, &unit.pkg, script_metas, unit.kind, ToolKind::Rustdoc)
     }
 
     /// Returns a [`ProcessBuilder`] appropriate for running a process for the
@@ -342,14 +394,7 @@ impl<'gctx> Compilation<'gctx> {
     }
 
     pub fn target_runner(&self, kind: CompileKind) -> Option<&(PathBuf, Vec<String>)> {
-        let target_applies_to_host = self.gctx.target_applies_to_host().unwrap_or(true);
-        let kind = if !target_applies_to_host && kind.is_host() {
-            // Use explicit host target tuple when `target-applies-to-host=false`
-            // This ensures `host.runner` won't be accidentally applied to `cargo run` / `cargo test`.
-            explicit_host_kind(&self.host)
-        } else {
-            kind
-        };
+        let kind = runner_config_kind(self.gctx, &self.host, kind);
         self.runners.get(&kind).and_then(|x| x.as_ref())
     }
 
@@ -399,14 +444,28 @@ impl<'gctx> Compilation<'gctx> {
         } else {
             ProcessBuilder::new(cmd)
         };
-        let tool_kind = ToolKind::TargetProcess;
-        let mut builder = self.fill_env(builder, pkg, script_metas, kind, tool_kind)?;
+        let builder = self.fill_env(builder, pkg, script_metas, kind, ToolKind::TargetProcess)?;
+        Ok(self.with_jobserver(builder))
+    }
 
+    /// Sets the same unit-specific environment that examples inherit when rustdoc runs them.
+    pub(crate) fn cached_doctest_process(
+        &self,
+        executable: &Path,
+        unit: &Unit,
+        script_metas: Option<&Vec<UnitHash>>,
+    ) -> CargoResult<ProcessBuilder> {
+        let builder =
+            self.configure_rustdoc_env(ProcessBuilder::new(executable), unit, script_metas)?;
+        Ok(self.with_jobserver(builder))
+    }
+
+    /// Passes the parent jobserver to the child process when one is available.
+    fn with_jobserver(&self, mut builder: ProcessBuilder) -> ProcessBuilder {
         if let Some(client) = self.gctx.jobserver_from_env() {
             builder.inherit_jobserver(client);
         }
-
-        Ok(builder)
+        builder
     }
 
     /// Prepares a new process with an appropriate environment to run against
@@ -578,6 +637,21 @@ fn get_sysroot_target_libdir(
             Ok((kind, info.sysroot_target_libdir.clone()))
         })
         .collect()
+}
+
+/// Selects the runner for an executable, independently of the runner for host build tools.
+fn runner_config_kind(gctx: &GlobalContext, host: &str, kind: CompileKind) -> CompileKind {
+    if kind.is_host() && !gctx.target_applies_to_host().unwrap_or(true) {
+        explicit_host_kind(host)
+    } else {
+        kind
+    }
+}
+
+/// Returns whether host tests can run without a configured target runner.
+pub(super) fn host_tests_run_directly(bcx: &BuildContext<'_, '_>) -> bool {
+    let kind = runner_config_kind(bcx.gctx, &bcx.host_triple(), CompileKind::Host);
+    target_runner(bcx, kind).is_ok_and(|runner| runner.is_none())
 }
 
 fn target_runner(
