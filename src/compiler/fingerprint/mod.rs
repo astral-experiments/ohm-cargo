@@ -426,6 +426,7 @@ use super::PublicApiHash;
 use super::Unit;
 use super::UnitIndex;
 use super::Work;
+use super::build_runner::{DiagnosticRendering, is_unused_extern_notification};
 use super::custom_build::BuildDeps;
 
 pub use self::dep_info::Checksum;
@@ -673,17 +674,24 @@ fn previous_dependency_changes(fingerprint: &Fingerprint) -> PreviousDependencyC
 
 /// An unchanged crate-local API hash cannot hide changed metadata inherited
 /// from a dependency, such as a newly available foreign trait implementation.
-/// A pipelined check can finish before its dependency finalizes that metadata.
-fn metadata_dependency_may_have_changed(fingerprint: &Fingerprint) -> bool {
+/// A transitive terminal key can cover that change only in the current graph.
+/// Still fail closed if a pipelined dependency hasn't finished or a dependency
+/// was rebuilt separately before this invocation.
+fn metadata_dependency_may_have_changed(fingerprint: &Fingerprint, transitive_check: bool) -> bool {
     fingerprint
         .previously_changed_metadata_dependency
         .load(Ordering::Acquire)
         || fingerprint.deps.iter().any(|dependency| {
             dependency.carries_metadata
-                && matches!(
-                    dependency.fingerprint.build_state(),
-                    BuildState::Pending | BuildState::BuiltChanged
-                )
+                && match dependency.fingerprint.build_state() {
+                    BuildState::Pending => true,
+                    BuildState::BuiltChanged => {
+                        !transitive_check || !dependency.only_requires_rmeta
+                    }
+                    BuildState::BuiltUnchanged
+                    | BuildState::SkippedEarlyCutoff
+                    | BuildState::Fresh => false,
+                }
         })
 }
 
@@ -924,7 +932,16 @@ enum FingerprintComparison {
     Dirty {
         /// The reason why the unit is dirty.
         reason: DirtyReason,
+        /// The layout used when rustc last built this unit.
+        previous_rendering: Option<DiagnosticRendering>,
     },
+}
+
+/// Whether a dirty unit has no compiler diagnostics that would replay in the old layout.
+fn no_rendered_diagnostics(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+        || paths::read_regular_bounded(path, 1024 * 1024)
+            .is_ok_and(|bytes| is_unused_extern_notification(&bytes))
 }
 
 /// Checks an existing unit without truncating, updating, or otherwise changing
@@ -951,24 +968,8 @@ pub(super) fn module_paths_unambiguous(
     build_root: &Path,
     dep_info: &Path,
 ) -> bool {
-    let Some(paths) = dep_info_paths(pkg_root, build_root, dep_info) else {
-        return false;
-    };
-    for path in paths {
-        if path.extension().is_none_or(|ext| ext != "rs") {
-            continue;
-        }
-        // Match rustc's existence check even when a candidate is a directory.
-        if path.with_extension("").join("mod.rs").exists()
-            || (path.ends_with("mod.rs")
-                && path
-                    .parent()
-                    .is_some_and(|dir| dir.with_extension("rs").exists()))
-        {
-            return false;
-        }
-    }
-    true
+    dep_info_paths(pkg_root, build_root, dep_info)
+        .is_some_and(|mut paths| paths.all(|path| !has_competing_module_path(&path)))
 }
 
 /// Whether rustc could see both `foo.rs` and `foo/mod.rs` for a recorded input.
@@ -1027,6 +1028,7 @@ pub(crate) fn existing_check_root(
                     DirtyReason::FsStatusOutdated(FsStatus::StaleItem(
                         StaleItem::FailedToReadMetadata { path },
                     )),
+                ..
             }) if unit.pkg.package_id().source_id().is_path()
                 && path.extension() == Some(OsStr::new("rmeta"))
                 && fingerprint.outputs.contains(&path)
@@ -1047,6 +1049,7 @@ pub(crate) fn existing_check_root(
                         | FsStatus::StaleDependency { .. }
                         | FsStatus::StaleDepFingerprint { .. },
                     ),
+                ..
             }) => Some(ExistingCheckRoot::WorkspaceChanged),
             _ => None,
         },
@@ -1086,11 +1089,14 @@ pub fn prepare_target(
     // information about failed comparisons to aid in debugging.
     let fingerprint = calculate(build_runner, unit)?;
     let mtime_on_use = build_runner.bcx.gctx.cli_unstable().mtime_on_use;
-    let dirty_reason = match compare_old_fingerprint(unit, &loc, &*fingerprint, mtime_on_use, force)
-    {
-        FingerprintComparison::Fresh => None,
-        FingerprintComparison::Dirty { reason } => Some(reason),
-    };
+    let (dirty_reason, previous_rendering) =
+        match compare_old_fingerprint(unit, &loc, &*fingerprint, mtime_on_use, force) {
+            FingerprintComparison::Fresh => (None, None),
+            FingerprintComparison::Dirty {
+                reason,
+                previous_rendering,
+            } => (Some(reason), previous_rendering),
+        };
 
     if dirty_reason.is_some() {
         build_runner.require_shared_cache_write_access(unit)?;
@@ -1137,7 +1143,9 @@ pub fn prepare_target(
     fingerprint.set_early_cutoff_candidate(
         is_early_cutoff_candidate(&fingerprint, &dirty_reason)
             && !previous_dependency_changes.any
-            && has_exclusive_metadata_access,
+            && has_exclusive_metadata_access
+            && (fingerprint.ohm_diagnostic_rendering == previous_rendering
+                || no_rendered_diagnostics(&build_runner.files().message_cache_path(unit))),
     );
     if fingerprint.ohm_worktree_namespace.is_some()
         && !fingerprint.must_recheck_native_link(unit)
@@ -1208,23 +1216,28 @@ pub fn prepare_target(
     // A terminal hash covers the selected binaries. Other binaries may have
     // cached diagnostics referring to positions in the old metadata. Keep
     // the new mtime so those consumers go stale when selected again.
+    let terminal = super::terminal_check_hash(build_runner, unit, false);
+    let transitive_check = terminal
+        && has_exclusive_metadata_access
+        && super::supports_transitive_check_hash(build_runner, unit)
+        && super::terminal_check_hash(build_runner, unit, true);
     let previous_metadata = (unit_uses_public_api_hash(build_runner, unit)
         && has_exclusive_metadata_access
-        && !super::terminal_check_hash(build_runner, unit, false))
-    .then(|| {
-        fingerprint
-            .outputs
-            .iter()
-            .find(|output| {
-                output.extension().and_then(|extension| extension.to_str()) == Some("rmeta")
-            })
-            .and_then(|output| {
-                paths::mtime(output)
-                    .ok()
-                    .map(|mtime| (output.clone(), mtime))
-            })
-    })
-    .flatten();
+        && !terminal)
+        .then(|| {
+            fingerprint
+                .outputs
+                .iter()
+                .find(|output| {
+                    output.extension().and_then(|extension| extension.to_str()) == Some("rmeta")
+                })
+                .and_then(|output| {
+                    paths::mtime(output)
+                        .ok()
+                        .map(|mtime| (output.clone(), mtime))
+                })
+        })
+        .flatten();
 
     let check_output_unchanged =
         move |state: &super::JobState<'_, '_>,
@@ -1251,7 +1264,9 @@ pub fn prepare_target(
 
             let unchanged_public_api_hash =
                 old_public_api_hash.as_ref() == Some(&new_public_api_hash);
-            if unchanged_public_api_hash && !metadata_dependency_may_have_changed(fingerprint) {
+            if unchanged_public_api_hash
+                && !metadata_dependency_may_have_changed(fingerprint, transitive_check)
+            {
                 preserve_metadata_generation(fingerprint, previous_metadata.as_ref());
                 *fingerprint.fs_status.lock().unwrap() = FsStatus::OutputUnchanged {
                     unit: fingerprint.index,
@@ -1439,6 +1454,10 @@ pub struct Fingerprint {
     /// identity. Filesystem checks must keep using the original paths above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ohm_worktree_namespace: Option<PathBuf>,
+    /// Checked only when skipping a dirty unit. Like ordinary Cargo, keep a
+    /// change of message format out of the hash used for normal freshness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ohm_diagnostic_rendering: Option<DiagnosticRendering>,
     /// Cached hash of the [`Fingerprint`] struct. Used to improve performance
     /// for hashing.
     #[serde(skip)]
@@ -1988,6 +2007,12 @@ impl Fingerprint {
                 // file from the package itself. Recompile once before relying on such a record.
                 (!registry_inputs || info.retained_registry_inputs)
                     && !info.files.is_empty()
+                    // A rebuilt dependency can introduce an alternative module without
+                    // changing any of the checksummed files. Registry sources are immutable.
+                    && info.files.iter().all(|(path, _)| {
+                        (registry_inputs && path.starts_with(pkg_root))
+                            || !has_competing_module_path(path)
+                    })
                     && find_stale_file(
                         &mut mtimes,
                         &mut checksums,
@@ -2010,6 +2035,7 @@ impl Fingerprint {
             deps: Vec::new(),
             local: Mutex::new(Vec::new()),
             ohm_worktree_namespace: None,
+            ohm_diagnostic_rendering: None,
             memoized_hash: Mutex::new(None),
             script_result: Mutex::new(None),
             worktree_reuse_hash: Mutex::new(None),
@@ -2800,11 +2826,66 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         }
     }
 
+    if build_runner.bcx.build_config.intent.is_doc()
+        && (unit.mode.is_doc() || (unit.mode.is_check() && unit.target.is_lib()))
+    {
+        check_rustdoc_inputs(build_runner, unit, &mut fingerprint)?;
+    }
+
     let fingerprint = Arc::new(fingerprint);
     build_runner
         .fingerprints
         .insert(unit.clone(), Arc::clone(&fingerprint));
     Ok(fingerprint)
+}
+
+/// Carry the last compiler invocation through checked libraries to rustdoc.
+///
+/// A check can preserve the rmeta mtime when the public API hash is unchanged.
+/// Rustdoc also uses details outside that hash, such as the end of an inlined
+/// function's signature. The translated dep-info still dates the compilation.
+fn check_rustdoc_inputs(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    fingerprint: &mut Fingerprint,
+) -> CargoResult<()> {
+    let status = fingerprint.fs_status.get_mut().unwrap();
+    let FsStatus::UpToDate { mtimes, .. } = status else {
+        return Ok(());
+    };
+    let newest_dep = fingerprint
+        .deps
+        .iter()
+        .filter(|dep| dep.carries_metadata)
+        .filter_map(|dep| {
+            let index = dep.fingerprint.index;
+            let mtime = build_runner.rustdoc_input_mtimes.get(&index)?;
+            Some((index, *mtime))
+        })
+        .max_by_key(|(_, mtime)| *mtime);
+
+    if unit.mode.is_check() {
+        let mut newest = newest_dep.map(|(_, mtime)| mtime);
+        if unit.is_local() && unit_uses_public_api_hash(build_runner, unit) {
+            let mtime = paths::mtime(&dep_info_loc(build_runner, unit))?;
+            newest = newest.max(Some(mtime));
+        }
+        if let Some(mtime) = newest {
+            build_runner
+                .rustdoc_input_mtimes
+                .insert(fingerprint.index, mtime);
+        }
+    } else if let Some((unit, dep_mtime)) = newest_dep
+        && let Some(&max_mtime) = mtimes.values().max()
+        && dep_mtime > max_mtime
+    {
+        *status = FsStatus::StaleDependency {
+            unit,
+            dep_mtime,
+            max_mtime,
+        };
+    }
+    Ok(())
 }
 
 /// Hashes the profile and mode used by an existing compilation fingerprint.
@@ -2973,7 +3054,8 @@ fn calculate_normal(
         // were copied. This injected path mapping also changes rustc's output.
         ("ohm-worktree-seeds", remap).hash(&mut config);
     }
-    if unit_consumes_public_api_hash(build_runner, unit) {
+    let consumes_public_api_hash = unit_consumes_public_api_hash(build_runner, unit);
+    if consumes_public_api_hash {
         // Older generations could reuse metadata across changes to generated Rust libraries.
         ("ohm-reduced-dependency-rebuild", 4_u8).hash(&mut config);
         // For these checks the package binaries aren't dependencies. Their names
@@ -2989,6 +3071,9 @@ fn calculate_normal(
     // Force a new artifact notification when the graph needs the exact key again.
     if super::terminal_check_hash(build_runner, unit, false) {
         ("ohm-terminal-declaration-hash", 2_u8).hash(&mut config);
+        if super::supports_transitive_check_hash(build_runner, unit) {
+            "ohm-transitive-check-hash-v1".hash(&mut config);
+        }
     }
     if super::unit_suppresses_default_public_api_hash(build_runner, unit) {
         ("ohm-terminal-check-public-api-hash", 1_u8).hash(&mut config);
@@ -3028,6 +3113,8 @@ fn calculate_normal(
         deps,
         local: Mutex::new(local),
         ohm_worktree_namespace,
+        ohm_diagnostic_rendering: consumes_public_api_hash
+            .then(|| build_runner.diagnostic_rendering()),
         memoized_hash: Mutex::new(None),
         script_result: Mutex::new(None),
         worktree_reuse_hash: Mutex::new(None),
@@ -3403,7 +3490,7 @@ fn compare_old_fingerprint(
 
     match compare.as_ref() {
         Ok(FingerprintComparison::Fresh) => {}
-        Ok(FingerprintComparison::Dirty { reason }) => {
+        Ok(FingerprintComparison::Dirty { reason, .. }) => {
             info!(
                 "fingerprint dirty for {}/{:?}/{:?}",
                 unit.pkg, unit.mode, unit.target,
@@ -3422,10 +3509,12 @@ fn compare_old_fingerprint(
     match compare {
         Ok(FingerprintComparison::Fresh) if forced => FingerprintComparison::Dirty {
             reason: DirtyReason::Forced,
+            previous_rendering: None,
         },
         Ok(cmp) => cmp,
         Err(_) => FingerprintComparison::Dirty {
             reason: DirtyReason::FreshBuild,
+            previous_rendering: None,
         },
     }
 }
@@ -3475,7 +3564,10 @@ fn _compare_old_fingerprint(
         reason = DirtyReason::PreviousBuildIncomplete;
     }
 
-    Ok(FingerprintComparison::Dirty { reason })
+    Ok(FingerprintComparison::Dirty {
+        reason,
+        previous_rendering: old_fingerprint.ohm_diagnostic_rendering,
+    })
 }
 
 /// Calculates the fingerprint of a unit thats contains no dep-info files.
@@ -4292,7 +4384,8 @@ mod early_cutoff_tests {
         assert!(matches!(
             _compare_old_fingerprint(&path, &current).unwrap(),
             FingerprintComparison::Dirty {
-                reason: DirtyReason::PreviousBuildIncomplete
+                reason: DirtyReason::PreviousBuildIncomplete,
+                ..
             }
         ));
     }
@@ -4541,11 +4634,16 @@ mod early_cutoff_tests {
     #[test]
     fn changed_or_pending_metadata_dependency_propagates_through_unchanged_public_api() {
         for state in [BuildState::BuiltChanged, BuildState::Pending] {
+            let pending = matches!(state, BuildState::Pending);
             let dependency = make_fingerprint(FsStatus::Stale, state);
             let mut fingerprint = make_stale_due_to_dep();
             fingerprint.deps.push(make_dep_fingerprint(dependency));
 
-            assert!(metadata_dependency_may_have_changed(&fingerprint));
+            assert!(metadata_dependency_may_have_changed(&fingerprint, false));
+            assert_eq!(
+                metadata_dependency_may_have_changed(&fingerprint, true),
+                pending
+            );
         }
     }
 
@@ -4564,7 +4662,8 @@ mod early_cutoff_tests {
             .previously_changed_metadata_dependency
             .store(true, Ordering::Release);
 
-        assert!(metadata_dependency_may_have_changed(&fingerprint));
+        assert!(metadata_dependency_may_have_changed(&fingerprint, false));
+        assert!(metadata_dependency_may_have_changed(&fingerprint, true));
     }
 
     #[test]
@@ -4576,7 +4675,7 @@ mod early_cutoff_tests {
         let mut fingerprint = make_stale_due_to_dep();
         fingerprint.deps.push(dependency);
 
-        assert!(!metadata_dependency_may_have_changed(&fingerprint));
+        assert!(!metadata_dependency_may_have_changed(&fingerprint, false));
     }
 
     #[test]
@@ -4585,7 +4684,7 @@ mod early_cutoff_tests {
         let mut fingerprint = make_stale_due_to_dep();
         fingerprint.deps.push(make_dep_fingerprint(dependency));
 
-        assert!(!metadata_dependency_may_have_changed(&fingerprint));
+        assert!(!metadata_dependency_may_have_changed(&fingerprint, false));
     }
 
     #[test]

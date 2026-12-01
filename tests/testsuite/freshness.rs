@@ -4187,6 +4187,55 @@ fn private_dependency_rebuild_preserves_check_metadata_generation() {
     assert_private_dependency_rebuild_preserves_metadata_generation("check");
 }
 
+#[cargo_test]
+fn rustdoc_updates_inlined_source_links_after_an_api_preserving_check() {
+    let wrapper = public_api_hash_wrapper();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[workspace]\n[dependencies]\nleaf.path = 'leaf'\n",
+                basic_manifest("facade", "0.1.0"),
+            ),
+        )
+        .file(
+            "src/lib.rs",
+            "extern crate leaf;\n#[doc(inline)]\npub use leaf::read;\n",
+        )
+        .file("leaf/Cargo.toml", &basic_manifest("leaf", "0.1.0"))
+        .file(
+            "leaf/src/lib.rs",
+            "#![doc(html_root_url = \"https://docs.invalid/\")]\npub fn read() ->\n    u32 { 7 }\n",
+        )
+        .build();
+    let cargo = |command: &str| {
+        let mut cargo = p.cargo(command);
+        cargo
+            .env("RUSTC_WRAPPER", &wrapper)
+            .env("RUSTFLAGS", "-Zpublic-api-hash");
+        cargo
+    };
+    let page = "target/doc/facade/fn.read.html";
+    cargo("doc --no-deps").run();
+    assert!(p.read_file(page).contains("src/leaf/lib.rs.html#2-3\""));
+
+    if is_coarse_mtime() {
+        sleep_ms(1000);
+    }
+    p.change_file(
+        "leaf/src/lib.rs",
+        "#![doc(html_root_url = \"https://docs.invalid/\")]\npub fn read() -> u32 { 7 }\n",
+    );
+    cargo("check -p leaf").run();
+    cargo("doc --no-deps -v")
+        .with_stderr_contains("[FRESH] leaf [..]")
+        .run();
+    assert!(p.read_file(page).contains("src/leaf/lib.rs.html#2\""));
+    cargo("doc --no-deps -v")
+        .with_stderr_contains("[FRESH] facade [..]")
+        .run();
+}
+
 fn assert_private_dependency_rebuild_propagates_link_generation(package: &str) {
     let wrapper = public_api_hash_wrapper();
     let p = project()
@@ -7614,6 +7663,83 @@ fn checked_bundled_archive_reopens_the_git_dependency_search_path() {
     run().with_stdout_data("9\n").run();
 }
 
+#[cargo_test]
+fn early_cutoff_respects_the_requested_warning_format() {
+    let wrapper = public_api_hash_wrapper();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\ndep = {{ path = \"dep\" }}",
+                basic_manifest("foo", "0.1.0"),
+            ),
+        )
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file("dep/src/lib.rs", "pub fn n() -> u8 { 1 }")
+        .file("src/lib.rs", "fn unused() { dep::n(); }")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("-Zohm-defaults check -v");
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("RUSTC_WRAPPER", &wrapper);
+        cmd
+    };
+    check().run();
+
+    p.change_file("dep/src/lib.rs", "pub fn n() -> u8 { 2 }");
+    let short = "[..]lib.rs:1:4: [WARNING] function `unused` is never used";
+    check()
+        .arg("--message-format=short")
+        .with_stderr_contains(short)
+        .run();
+
+    // A second edit can still reuse the warning now that the layout matches.
+    p.change_file("dep/src/lib.rs", "pub fn n() -> u8 { 3 }");
+    check()
+        .arg("--message-format=short")
+        .with_stderr_contains(short)
+        .with_stderr_does_not_contain("[..]--crate-name foo [..]")
+        .run();
+
+    // Without a warning, either layout can reuse the same output.
+    p.change_file("src/lib.rs", "pub fn used() { dep::n(); }");
+    check().run();
+    p.change_file("dep/src/lib.rs", "pub fn n() -> u8 { 4 }");
+    check()
+        .arg("--message-format=short")
+        .with_stderr_does_not_contain("[..]--crate-name foo [..]")
+        .run();
+}
+
+#[cargo_test]
+fn early_cutoff_rechecks_module_lookup_after_a_library_edit() {
+    let wrapper = public_api_hash_wrapper();
+    let p = project()
+        .file("src/main.rs", "mod data; fn main() { foo::value(); }")
+        .file("src/data.rs", "")
+        .file("src/lib.rs", "pub fn value() -> u8 { 1 }")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("-Zohm-defaults check");
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("RUSTC_WRAPPER", &wrapper);
+        cmd
+    };
+    check().run();
+
+    // Moving the implementation leaves the library API unchanged, but makes
+    // the binary's module ambiguous. Its old dep-info names only data.rs.
+    p.change_file("src/data/mod.rs", "pub(super) fn item() -> u8 { 2 }");
+    p.change_file(
+        "src/lib.rs",
+        "pub fn value() -> u8 { helper::item() }\n#[path = \"data/mod.rs\"] mod helper;",
+    );
+    check()
+        .with_status(101)
+        .with_stderr_contains("[..]E0761[..]")
+        .run();
+}
+
 #[cfg(feature = "ohm-defaults")]
 #[cargo_test]
 fn whole_crate_hash_hint_follows_binary_usage_and_current_graph() {
@@ -7698,6 +7824,104 @@ fn supports_terminal_declaration_hash() -> bool {
         .args(&["-Zohm-terminal-check-hash", "--print=sysroot"])
         .exec_with_output()
         .is_ok()
+}
+
+#[cfg(feature = "ohm-defaults")]
+#[cargo_test]
+fn terminal_check_can_cut_off_a_transitive_change_only_for_current_consumers() {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    if cargo_test_support::process(rustc)
+        .args(&["-Zohm-transitive-check-hash", "--print=sysroot"])
+        .exec_with_output()
+        .is_err()
+    {
+        return;
+    }
+    let source = "pub struct Value; pub const SIZE: usize = 1; pub const OTHER: usize = 1;";
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                middle = { path = "middle" }
+            "#,
+        )
+        .file(
+            "middle/Cargo.toml",
+            r#"
+                [package]
+                name = "middle"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                dep = { path = "../dep" }
+            "#,
+        )
+        .file("middle/src/lib.rs", "pub use dep::{SIZE, Value};")
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file("dep/src/lib.rs", source)
+        .file(
+            "src/bin/other.rs",
+            "fn main() { let _: [(); 1] = [(); middle::SIZE]; }",
+        )
+        .file(
+            "src/bin/app.rs",
+            r#"
+                trait Local { fn clone(&self); }
+                impl Local for middle::Value { fn clone(&self) {} }
+                fn main() { middle::Value.clone(); }
+            "#,
+        )
+        .build();
+    let check = |selection: &str| {
+        let mut cmd = p.cargo(&format!("-Zohm-defaults check -v {selection}"));
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("CARGO_INCREMENTAL", "1")
+            .env_remove("LIBRARY_PATH");
+        cmd
+    };
+    check("--bins").run();
+    // The selected app sees a new interface. The other binary stays stale.
+    let changed = source.replace("SIZE: usize = 1", "SIZE: usize = 2");
+    p.change_file("dep/src/lib.rs", &changed);
+    check("--bin app")
+        .with_stderr_contains("[..]--crate-name app [..]")
+        .run();
+    let unrelated = changed.replace("OTHER: usize = 1", "OTHER: usize = 2");
+    p.change_file("dep/src/lib.rs", &unrelated);
+    check("--bin app")
+        .with_stderr_contains("[..]-Zohm-transitive-check-hash [..]--crate-name middle [..]")
+        .with_stderr_does_not_contain("[..]--crate-name app [..]")
+        .run();
+    check("--bin app")
+        .with_stderr_does_not_contain("[..]--crate-name [..]")
+        .run();
+    // An equal key from the latest two builds cannot validate an older consumer.
+    p.change_file("dep/src/lib.rs", &changed);
+    check("--bin other")
+        .with_status(101)
+        .with_stderr_contains("error[E0308]: mismatched types")
+        .run();
+    check("--bin app")
+        .env("RUSTFLAGS", "--cfg extra")
+        .with_stderr_contains("[..]--crate-name app [..]")
+        .with_stderr_does_not_contain("[..]-Zohm-transitive-check-hash[..]")
+        .run();
+    check("--bin app").run();
+    // The new foreign implementation is visible without an explicit reexport.
+    p.change_file(
+        "dep/src/lib.rs",
+        &format!("{changed} impl Clone for Value {{ fn clone(&self) -> Self {{ Value }} }}"),
+    );
+    check("--bin app")
+        .with_status(101)
+        .with_stderr_contains("error[E0034]: multiple applicable items in scope")
+        .run();
 }
 
 #[cfg(feature = "ohm-defaults")]
