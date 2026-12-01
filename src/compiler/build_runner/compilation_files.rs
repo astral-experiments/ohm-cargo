@@ -579,7 +579,8 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                     }
                 }
                 let rustc = util::short_hash(&(
-                    "ohm-ordered-shared-unit-locks-v2",
+                    // Older writers do not take the directory lock during publication.
+                    "ohm-ordered-shared-unit-locks-v3",
                     (
                         &compiler.verbose_version,
                         &compiler.path,
@@ -1830,7 +1831,7 @@ fn is_immutable_registry_unit(
     eligible
 }
 
-/// Rejects compiler options and target specifications that can execute opaque external code.
+/// Rejects compiler options and target specifications that need workspace-local execution.
 ///
 /// Response files, dynamic LLVM extensions, custom targets, and linker overrides remain private.
 fn unit_uses_custom_codegen_backend(
@@ -1910,6 +1911,17 @@ fn unit_uses_custom_codegen_backend(
                 .flatten()
                 .map(String::as_str),
         );
+
+    // A registry rlib can bundle an archive selected by #[link] from a caller's
+    // native search path. Only cross-workspace artifact reuse needs this check.
+    // A check reusing the rlib's metadata does not consume the bundled code.
+    if matches!(unit.mode, CompileMode::Build | CompileMode::Test)
+        && crate::compiler::may_have_compiler_flag(flags.clone(), |flag, path, _| {
+            flag == "L" && path.starts_with("native=")
+        })
+    {
+        return true;
+    }
 
     unit_compiler_arguments_use_opaque_execution(unit, host.as_str(), target_sysroot, flags)
 }
@@ -2024,7 +2036,7 @@ fn apple_executable_profile_uses_external_tools(
         || (debuginfo_enabled && split_debuginfo == Some("packed"))
 }
 
-/// Recognizes every spelling that can inject native code or opaque compiler tools.
+/// Checks for native inputs, compiler tools and outputs outside Cargo's artifact set.
 fn compiler_arguments_use_opaque_execution<'a>(
     flags: impl IntoIterator<Item = &'a str>,
     executable_unit: bool,
@@ -2032,68 +2044,25 @@ fn compiler_arguments_use_opaque_execution<'a>(
     profile_debuginfo_enabled: bool,
     trusted_objcopy: impl Fn() -> bool,
 ) -> bool {
-    let mut flags = flags.into_iter();
-    while let Some(flag) = flags.next() {
-        if apple_executable && !profile_debuginfo_enabled && flag == "-g" {
-            return true;
+    crate::compiler::may_have_compiler_flag(flags.into_iter(), |flag, value, _| match flag {
+        "g" => apple_executable && !profile_debuginfo_enabled,
+        "l" | "target" | "sysroot" | "extern" | "library-path" => true,
+        "emit" | "o" | "out-dir" | "print" => true,
+        "L" => {
+            executable_unit || (!value.starts_with("native=") && !value.starts_with("framework="))
         }
-        if flag.starts_with('@')
-            || flag.starts_with("-l")
-            || matches!(
-                flag,
-                "--target" | "--sysroot" | "--extern" | "--library-path"
-            )
-            || flag.starts_with("--target=")
-            || flag.starts_with("--sysroot=")
-            || flag.starts_with("--extern=")
-            || flag.starts_with("--library-path=")
-        {
-            return true;
-        }
-        if flag == "-L" {
-            let Some(search_path) = flags.next() else {
-                return true;
-            };
-            if executable_unit
-                || (!search_path.starts_with("native=") && !search_path.starts_with("framework="))
-            {
-                return true;
-            }
-            continue;
-        }
-        if let Some(search_path) = flag.strip_prefix("-L") {
-            if executable_unit
-                || (!search_path.starts_with("native=") && !search_path.starts_with("framework="))
-            {
-                return true;
-            }
-            continue;
-        }
-        let option = if matches!(flag, "-C" | "-Z" | "--codegen") {
-            let Some(option) = flags.next() else {
-                return true;
-            };
-            Some(option)
-        } else {
-            flag.strip_prefix("-C")
-                .or_else(|| flag.strip_prefix("-Z"))
-                .or_else(|| flag.strip_prefix("--codegen="))
-        };
-        if option.is_some_and(|option| {
-            option.is_empty()
-                || compiler_option_uses_opaque_execution(option)
+        "C" | "Z" | "codegen" => {
+            value.is_empty()
+                || compiler_option_uses_opaque_execution(value)
                 || (apple_executable
                     && compiler_option_uses_apple_auxiliary_tools(
-                        option,
+                        value,
                         profile_debuginfo_enabled,
                         &trusted_objcopy,
                     ))
-        }) {
-            return true;
         }
-    }
-
-    false
+        _ => false,
+    })
 }
 
 /// Apple links spawn auxiliary tools for nontrivial stripping and packed debug data.
@@ -2111,38 +2080,48 @@ fn compiler_option_uses_apple_auxiliary_tools(
     }
 }
 
-/// Executable compiler extensions and command-line linker overrides bypass toolchain identity.
+/// Compiler extensions, linker overrides and side outputs require local execution.
 fn compiler_option_uses_opaque_execution(option: &str) -> bool {
-    option.starts_with('@')
+    let name = option.split_once('=').map_or(option, |(name, _)| name);
+    let normalized = name.contains('_').then(|| name.replace('_', "-"));
+    let name = normalized.as_deref().unwrap_or(name);
+    name.starts_with('@')
         || matches!(
-            option.split('=').next(),
-            Some(
-                "codegen-backend"
-                    | "codegen_backend"
-                    | "llvm-plugins"
-                    | "llvm_plugins"
-                    | "autodiff"
-                    | "default-linker-libraries"
-                    | "default_linker_libraries"
-                    | "link-self-contained"
-                    | "link_self_contained"
-                    | "linker"
-                    | "linker-flavor"
-                    | "linker_flavor"
-                    | "linker-features"
-                    | "linker_features"
-                    | "dlltool"
-                    | "link-arg"
-                    | "link_arg"
-                    | "link-args"
-                    | "link_args"
-                    | "pre-link-arg"
-                    | "pre_link_arg"
-                    | "pre-link-args"
-                    | "pre_link_args"
-                    | "linker-plugin-lto"
-                    | "linker_plugin_lto"
-            )
+            name,
+            "codegen-backend"
+                | "llvm-plugins"
+                | "autodiff"
+                | "default-linker-libraries"
+                | "link-self-contained"
+                | "linker"
+                | "linker-flavor"
+                | "linker-features"
+                | "dlltool"
+                | "link-arg"
+                | "link-args"
+                | "pre-link-arg"
+                | "pre-link-args"
+                | "linker-plugin-lto"
+        )
+        // A cache hit restores Cargo's artifacts. Files and reports explicitly
+        // requested from rustc must be produced by the current workspace.
+        || name.starts_with("dump-")
+        || name.starts_with("print-")
+        || matches!(
+            name,
+            "incremental"
+                | "save-temps"
+                | "temps-dir"
+                | "llvm-args"
+                | "llvm-time-trace"
+                | "metrics-dir"
+                | "nll-facts"
+                | "remark"
+                | "remark-dir"
+                | "self-profile"
+                | "split-dwarf-out-dir"
+                | "thinlto-cache"
+                | "unpretty"
         )
 }
 
@@ -3313,6 +3292,19 @@ mod shared_registry_tests {
             &["-Z", "llvm-plugins="],
             &["-l", "injected"],
             &["-linjected"],
+            &["-glstatic=injected"],
+            &["--l", "static=injected"],
+            &["-vOgL/opaque/libraries"],
+            &["--L=/opaque/libraries"],
+            &["-gZ", "codegen-backend=llvm"],
+            &["--C=linker=custom"],
+            &["-o", "-C", "-lstatic=injected"],
+            &["--emit", "llvm-ir=report.ll"],
+            &["-gooutput"],
+            &["-Zdump_mir=all"],
+            &["--Z=self-profile=reports"],
+            &["-gC", "incremental=custom"],
+            &["--codegen=save-temps"],
             &["--library-path", "/opaque/libraries"],
             &["--library-path=/opaque/libraries"],
             &["@opaque-response-file"],
@@ -3423,6 +3415,8 @@ mod shared_registry_tests {
 
         for flags in [
             &["-g"][..],
+            &["-OgCopt-level=1"][..],
+            &["--g"][..],
             &["-Cdebuginfo=1"][..],
             &["-C", "debuginfo=2"][..],
             &["--codegen=debuginfo=full"][..],
