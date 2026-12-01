@@ -844,14 +844,15 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     ) -> CargoResult<Compilation<'gctx>> {
         let bcx = self.bcx;
         let reserve_checksum_slots = self.reserve_checksum_slots;
-        let retry = self.deferred_dev_deps.retry.clone();
+        let attempt = self.deferred_dev_deps.clone();
         let result = self.retry_with_shared_cache_write_locks(|runner| {
             runner.compile_inner(exec, preserve_existing_check_graph)
         });
-        if result.is_err() && retry.load(std::sync::atomic::Ordering::Relaxed) {
+        if result.is_err() && attempt.retry_requested() {
             tracing::info!(target: "cargo::compiler::ohm_deferred_dev_deps", "retrying complete graph");
             let mut runner = Self::new_with_checksum_reservations(bcx, reserve_checksum_slots)?;
             runner.deferred_dev_deps.disabled = true;
+            runner.deferred_dev_deps.reported = attempt.reported;
             return runner.retry_with_shared_cache_write_locks(|runner| {
                 runner.compile_inner(exec, preserve_existing_check_graph)
             });
@@ -866,8 +867,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     ) -> CargoResult<T> {
         let bcx = self.bcx;
         let reserve_checksum_slots = self.reserve_checksum_slots;
-        let deferred_disabled = self.deferred_dev_deps.disabled;
-        let deferred_retry = self.deferred_dev_deps.retry.clone();
+        let deferred = self.deferred_dev_deps.clone();
         let mut exclusive = self.exclusive_shared_cache_units.clone();
         let mut runner = self;
         loop {
@@ -880,8 +880,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                         bail!("shared registry writer reservation did not make progress");
                     }
                     runner = Self::new_with_checksum_reservations(bcx, reserve_checksum_slots)?;
-                    runner.deferred_dev_deps.disabled = deferred_disabled;
-                    runner.deferred_dev_deps.retry = deferred_retry.clone();
+                    runner.deferred_dev_deps = deferred.clone();
                     runner.exclusive_shared_cache_units = exclusive.clone();
                 }
                 result => return result,
@@ -1935,7 +1934,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 self.lock_manager.lock_shared(self, &check)?;
             }
             if fingerprint::existing_unit_is_fresh(self, &check)?
-                || self.test_check_has_unsupported_flags(&check)
+                || self.may_require_extra_outputs(&check)
                 // Native metadata retains its native crate identity. Do not
                 // expose it to a consumer planned with the check identity.
                 || !self.is_terminal_check_unit(&check)
@@ -2029,10 +2028,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         Ok(())
     }
 
-    /// Rejects requested compiler outputs and unaudited user-supplied unstable options.
-    /// Native artifacts cannot provide check-specific assembly, IR, or tracing
-    /// output. Ordinary checking must handle these options itself.
-    fn test_check_has_unsupported_flags(&self, unit: &Unit) -> bool {
+    /// Whether skipping this compiler invocation could omit requested outputs.
+    /// Treat user-supplied unstable options conservatively.
+    pub(super) fn may_require_extra_outputs(&self, unit: &Unit) -> bool {
         let rustflags = self.configured_rustflags(unit);
         let extra_args = self
             .bcx
