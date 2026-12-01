@@ -1068,9 +1068,8 @@ fn rustc(
     let build_dir = build_runner.bcx.ws.build_dir().into_path_unlocked();
     let shared_registry_root = build_runner
         .bcx
-        .gctx
-        .cli_unstable()
-        .ohm_shared_registry_cache
+        .ws
+        .shared_registry_cache_enabled()
         .then(|| build_dir.clone());
     let pkg_root = unit.pkg.root().to_path_buf();
     let cwd = rustc
@@ -1691,6 +1690,39 @@ fn downgrade_lock_to_shared(lock: LockKey) -> Work {
     })
 }
 
+/// Publishes a directory link inside a unique workspace build directory on a cold or fresh build.
+fn workspace_output_link(source: &Path, views: &Path, name: &str) -> CargoResult<PathBuf> {
+    // A view lives at `build/<views>/<hash>/<name>`. Link within `build` using
+    // relative paths so the view follows its outputs when the tree moves.
+    let target = if cfg!(unix)
+        && let Ok(relative) = source.strip_prefix(views.parent().unwrap())
+    {
+        Path::new("../..").join(relative)
+    } else {
+        source.to_owned()
+    };
+    let entry = views.join(crate::util::short_hash(&target));
+    let link = entry.join(name);
+    if !same_file::is_same_file(source, &link).unwrap_or(false) {
+        paths::create_dir_all(views)?;
+        let staging = tempfile::tempdir_in(views)?;
+        let staged_link = staging.path().join(name);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &staged_link)?;
+        #[cfg(windows)]
+        junction::create(source, &staged_link)
+            .or_else(|_| std::os::windows::fs::symlink_dir(source, &staged_link))?;
+        if let Err(err) = std::fs::rename(staging.path(), &entry)
+            && !same_file::is_same_file(source, &link).unwrap_or(false)
+        {
+            return Err(err).with_context(|| {
+                format!("failed to expose build outputs at `{}`", entry.display())
+            });
+        }
+    }
+    Ok(link)
+}
+
 /// Link the compiled target (often of form `foo-{metadata_hash}`) to the
 /// final target. This must happen during both "Fresh" and "Compile".
 fn link_targets(
@@ -1713,6 +1745,17 @@ fn link_targets(
     let features = unit.features.iter().map(|s| s.to_string()).collect();
     let json_messages = bcx.build_config.emit_json();
     let executable = build_runner.get_executable(unit)?;
+    let test_output_views = (json_messages
+        && unit_mode.is_any_test()
+        && bcx.ws.shared_registry_cache_enabled())
+    .then(|| {
+        let layout = build_runner.files().layout(unit.kind);
+        let build = match layout.artifact_dir() {
+            Some(artifacts) => artifacts.dest().join("build"),
+            None => layout.build_dir().build().to_path_buf(),
+        };
+        build.join(".ohm-test-binaries")
+    });
     let mut target = Target::clone(&unit.target);
     if let TargetSourcePath::Metabuild = target.src_path() {
         // Give it something to serialize.
@@ -1748,6 +1791,21 @@ fn link_targets(
         }
 
         if json_messages {
+            let mut executable = executable;
+            if let (Some(views), Some(path)) = (&test_output_views, &mut executable)
+                && path.is_file()
+            {
+                // Cargo JSON consumers recover the profile's dylib directory from
+                // `build/<package>/<unit>/out/<test>`. Keep the unit's sibling files together.
+                let original = path.parent().unwrap();
+                let view = workspace_output_link(original, views, "out")?;
+                for filename in &mut destinations {
+                    if let Ok(relative) = filename.strip_prefix(original) {
+                        *filename = view.join(relative);
+                    }
+                }
+                *path = view.join(path.file_name().unwrap());
+            }
             let debuginfo = match profile.debuginfo.into_inner() {
                 TomlDebugInfo::None => machine_message::ArtifactDebuginfo::Int(0),
                 TomlDebugInfo::Limited => machine_message::ArtifactDebuginfo::Int(1),
@@ -1833,10 +1891,35 @@ fn add_plugin_deps(
 }
 
 fn get_dynamic_search_path(path: &Path) -> &Path {
+    split_dynamic_search_path(path).1
+}
+
+fn split_dynamic_search_path(path: &Path) -> (Option<&str>, &Path) {
     match path.to_str().and_then(|s| s.split_once("=")) {
-        Some(("native" | "crate" | "dependency" | "framework" | "all", path)) => Path::new(path),
-        _ => path,
+        Some((kind @ ("native" | "crate" | "dependency" | "framework" | "all"), path)) => {
+            (Some(kind), Path::new(path))
+        }
+        _ => (None, path),
     }
+}
+
+/// Resolves a search directory inside a Cargo-managed registry build script's output.
+fn shared_registry_search_path(dir: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    let canonical = dir.canonicalize().ok()?;
+    let components: Vec<_> = canonical
+        .strip_prefix(canonical_root)
+        .ok()?
+        .components()
+        .map(|component| component.as_os_str())
+        .collect();
+    components
+        .windows(6)
+        .any(|directory| {
+            directory[0] == OsStr::new("build")
+                && directory[1] == OsStr::new("registries")
+                && directory[5] == OsStr::new("out")
+        })
+        .then_some(canonical)
 }
 
 // Determine paths to add to the dynamic search path from -L entries
@@ -1859,19 +1942,7 @@ where
         if dir.starts_with(&root_output) {
             search_path.push(dir.to_path_buf());
         } else if let Some(root) = &shared_registry_root
-            && let Ok(canonical) = dir.canonicalize()
-            && let Ok(relative) = canonical.strip_prefix(root)
-            && {
-                let components = relative
-                    .components()
-                    .map(|component| component.as_os_str())
-                    .collect::<Vec<_>>();
-                components.windows(6).any(|directory| {
-                    directory[0] == OsStr::new("build")
-                        && directory[1] == OsStr::new("registries")
-                        && directory[5] == OsStr::new("out")
-                })
-            }
+            && let Some(canonical) = shared_registry_search_path(dir, root)
         {
             search_path.push(canonical);
         } else {
@@ -1972,6 +2043,7 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     // `unused_dependencies` tracking
     base.arg("--force-warn=unused_crate_dependencies");
 
+    build_runner.inherit_shared_cache_locks(&mut base)?;
     Ok(base)
 }
 
@@ -2117,6 +2189,7 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
         append_crate_version_flag(unit, &mut rustdoc);
     }
 
+    build_runner.inherit_shared_cache_locks(&mut rustdoc)?;
     Ok(rustdoc)
 }
 
