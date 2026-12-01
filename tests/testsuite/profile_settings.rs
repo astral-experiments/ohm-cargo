@@ -882,6 +882,301 @@ fn debug_options_valid() {
 }
 
 #[cargo_test(nightly, reason = "Ohm defaults require the Ohm compiler")]
+fn ohm_proc_macro_helpers() {
+    Package::new("leaf", "1.0.0")
+        .file("src/lib.rs", "pub struct Number(pub u8);")
+        .publish();
+    Package::new("helper", "1.0.0")
+        .dep("leaf", "1")
+        .file("src/lib.rs", "extern crate leaf; pub use leaf::Number;")
+        .publish();
+    let manifest = r#"
+        [package]
+        name = "foo"
+        version = "0.1.0"
+        edition = "2024"
+
+        [dependencies]
+        macros = { path = "macros" }
+        helper = "1"
+
+        [profile.custom]
+        inherits = "dev"
+
+        [profile.dev]
+        opt-level = 1
+        lto = "off"
+    "#;
+    let p = project()
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "const _: [(); 42] = [(); macros::number!()];")
+        .file(
+            "macros/Cargo.toml",
+            r#"
+                [package]
+                name = "macros"
+                version = "0.1.0"
+                edition = "2024"
+
+                [lib]
+                proc-macro = true
+
+                [dependencies]
+                local = { path = "../local" }
+                leaf = "1"
+
+                [build-dependencies]
+                local = { path = "../local" }
+                leaf = "1"
+            "#,
+        )
+        .file(
+            "macros/src/lib.rs",
+            r#"
+                use proc_macro::TokenStream;
+
+                #[proc_macro]
+                pub fn number(_: TokenStream) -> TokenStream {
+                    let number: leaf::Number = local::number();
+                    number.0.to_string().parse().unwrap()
+                }
+            "#,
+        )
+        .file(
+            "macros/build.rs",
+            "fn main() { let _: leaf::Number = local::number(); }",
+        )
+        .file(
+            "local/Cargo.toml",
+            r#"
+                [package]
+                name = "local"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                helper = "1"
+            "#,
+        )
+        .file(
+            "local/src/lib.rs",
+            "pub fn number() -> helper::Number { helper::Number(42) }",
+        )
+        .build();
+
+    let check = |defaults: &str, profile: &str, settings: &str, expected: &[&str]| {
+        p.change_file("Cargo.toml", &format!("{manifest}\n{settings}"));
+        let graph = p
+            .cargo(&format!(
+                "build --profile {profile} --unit-graph -Zunstable-options -Zohm-defaults={defaults}"
+            ))
+            .masquerade_as_nightly_cargo(&["unit-graph", "ohm-defaults"])
+            .run_json();
+        let units = graph["units"].as_array().unwrap();
+        let mut marked = Vec::new();
+        for unit in units {
+            if let Some(flags) = unit["profile"]["rustflags"].as_array() {
+                assert_eq!(
+                    flags,
+                    &["-Zllvm-module-flag=ohm.proc-macro-helper:u32:1:max"]
+                );
+                assert_eq!(unit["profile"]["codegen_units"], 2);
+                assert_eq!(unit["profile"]["opt_level"], "0");
+                marked.push(unit["target"]["name"].as_str().unwrap());
+            }
+        }
+        marked.sort();
+        if rustc_host() == "x86_64-unknown-linux-gnu" {
+            assert_eq!(marked, expected, "{graph}");
+            if expected.contains(&"helper") {
+                // The target library and the macro's build script each use
+                // their ordinary copy of helper.
+                let plain = units.iter().filter(|u| {
+                    u["target"]["name"] == "helper" && u["profile"]["rustflags"].is_null()
+                });
+                assert_eq!(plain.count(), 2, "{graph}");
+            }
+        } else {
+            assert!(marked.is_empty(), "{graph}");
+        }
+    };
+    check("yes", "dev", "", &["helper", "leaf"]);
+    check("yes", "custom", "", &["helper", "leaf"]);
+    check(
+        "yes",
+        "dev",
+        "[profile.dev.package.leaf]\ndebug = 1",
+        &["helper"],
+    );
+    check(
+        "yes",
+        "dev",
+        "[profile.dev.build-override]\nopt-level = 0",
+        &[],
+    );
+    check("yes", "dev", "codegen-units = 8", &[]);
+    check(
+        "yes",
+        "dev",
+        "[profile.dev.package.'*']\nopt-level = 1",
+        &[],
+    );
+    check("yes", "release", "", &[]);
+    check("no", "dev", "", &[]);
+
+    p.cargo("build -v -Zohm-defaults=yes")
+        .with_stderr_contains("[..]--crate-name macros [..]-C lto=off [..]")
+        .with_stderr_contains("[..]--crate-name helper [..]-C lto=off [..]")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .run();
+    p.cargo("build -Zohm-defaults=yes")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
+
+    // Both host subtrees have an unmarked path library and an overridden
+    // registry library in common. Each must see its own copy of leaf through
+    // both the direct dependency and local -> helper -> leaf.
+    check(
+        "yes",
+        "dev",
+        "[profile.dev.package.helper]\nopt-level = 0",
+        &["leaf"],
+    );
+    p.cargo("build -Zohm-defaults=yes")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .run();
+}
+
+#[cargo_test(nightly, reason = "Ohm defaults require the Ohm compiler")]
+fn ohm_prefers_helper_versions_used_by_workspace_macros() {
+    cargo_test_support::registry::alt_init();
+    for (macro_name, version) in [
+        ("older", "1.0.0"),
+        ("newer", "2.0.0"),
+        ("future", "3.1.0-beta"),
+    ] {
+        Package::new("helper", version).publish();
+        Package::new(macro_name, "1.0.0")
+            .proc_macro(true)
+            .dep("helper", version)
+            .publish();
+    }
+    Package::new("helper", "4.0.0").alternative(true).publish();
+    Package::new("unrelated", "1.0.0")
+        .registry_dep("helper", "4")
+        .alternative(true)
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["macros"]
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                older = "1"
+                newer = "1"
+                future = "1"
+                macros = { path = "macros" }
+                [profile.dev]
+                opt-level = 1
+                lto = "off"
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .file("macros/src/lib.rs", "")
+        .build();
+    let mut hashes = Vec::new();
+    for (requirement, preferred) in [
+        ("1", &["1.0.0"][..]),
+        ("2", &["2.0.0"]),
+        ("3.1.0-beta", &["3.1.0-beta"]),
+        // A broad requirement can also select a compatible prerelease.
+        (">=1, <4", &["1.0.0", "2.0.0", "3.1.0-beta"]),
+    ] {
+        p.change_file(
+            "macros/Cargo.toml",
+            &format!(
+                r#"
+                    [package]
+                    name = "macros"
+                    version = "0.1.0"
+                    edition = "2024"
+                    [lib]
+                    proc-macro = true
+                    [dependencies]
+                    renamed = {{ package = "helper", version = "{requirement}" }}
+                    unrelated = {{ registry = "alternative", version = "1" }}
+                "#
+            ),
+        );
+        let graph = p
+            .cargo("build --unit-graph -Zunstable-options -Zohm-defaults=yes")
+            .masquerade_as_nightly_cargo(&["unit-graph", "ohm-defaults"])
+            .run_json();
+        let helpers: Vec<_> = graph["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|unit| unit["target"]["name"] == "helper")
+            .collect();
+        // The workspace and registry macros continue to share a single helper
+        // per version, even when the workspace changes its preference.
+        assert_eq!(helpers.len(), 4, "{graph}");
+        if rustc_host() == "x86_64-unknown-linux-gnu" {
+            for unit in helpers {
+                let id = unit["pkg_id"].as_str().unwrap();
+                let (_, version) = id.rsplit_once('@').unwrap();
+                // Version 4 belongs to the other registry and is always marked.
+                let optimize = preferred.contains(&version) || version == "4.0.0";
+                assert_eq!(
+                    unit["profile"]["codegen_units"],
+                    if optimize { 2 } else { 1 }
+                );
+                let flag = if optimize {
+                    "-Zllvm-module-flag=ohm.proc-macro-helper:u32:1:max"
+                } else {
+                    "-Zllvm-module-flag=ohm.proc-macro-helper:u32:0:max"
+                };
+                assert_eq!(unit["profile"]["rustflags"].as_array().unwrap(), &[flag]);
+            }
+
+            // The dependency tree of older stays the same as the workspace
+            // changes its preference. Its helper's flag goes from 1 to 0,
+            // then stays at 0, then goes back to 1.
+            let output = p
+                .cargo("build -v -p older -Zohm-defaults=yes")
+                .masquerade_as_nightly_cargo(&["ohm-defaults"])
+                .run();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            if matches!(requirement, "1" | "2") {
+                let cmd = stderr
+                    .lines()
+                    .find(|l| l.contains("--crate-name older "))
+                    .unwrap();
+                let value = |key: &str| {
+                    cmd.split_whitespace()
+                        .find_map(|arg| arg.strip_prefix(key))
+                        .unwrap()
+                        .to_string()
+                };
+                hashes.push((value("metadata="), value("extra-filename=")));
+            } else {
+                assert!(!stderr.contains("--crate-name "), "{stderr}");
+            }
+        }
+    }
+    if rustc_host() == "x86_64-unknown-linux-gnu" {
+        assert_eq!(hashes[0].0, hashes[1].0);
+        assert_ne!(hashes[0].1, hashes[1].1);
+    }
+}
+
+#[cargo_test(nightly, reason = "Ohm defaults require the Ohm compiler")]
 fn ohm_default_debuginfo() {
     Package::new("bar", "1.0.0").publish();
     let p = project()
@@ -1349,4 +1644,221 @@ fn profile_hint_mostly_unused_nightly() {
             "[RUNNING] `rustc --crate-name foo [..] -Zhint-mostly-unused [..]",
         )
         .run();
+}
+
+#[cargo_test(nightly, reason = "Ohm defaults require the Ohm compiler")]
+fn ohm_inlines_workspace_build_helpers() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+                [workspace]
+                members = ["generator", "util"]
+                [profile.dev]
+                opt-level = 1
+                [build-dependencies]
+                genlib = { package = "generator", path = "generator" }
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo:rustc-env=VALUE={}", genlib::value()); }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"const _: () = assert!(env!("VALUE").len() == 2);"#,
+        )
+        .file(
+            "generator/Cargo.toml",
+            r#"
+                [package]
+                name = "generator"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                util = { path = "../util" }
+            "#,
+        )
+        .file(
+            "generator/src/lib.rs",
+            "pub fn value() -> u32 { util::number() }",
+        )
+        .file(
+            "util/Cargo.toml",
+            "[package]\nname='util'\nversion='0.1.0'\nedition='2024'",
+        )
+        .file("util/src/lib.rs", "pub fn number() -> u32 { 42 }")
+        .build();
+    let run = |command: &str, options: &str| {
+        let output = p
+            .cargo(&format!("{command} -v -p app -Zohm-defaults=yes {options}"))
+            .masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .run();
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let initial = run("check", "");
+    if rustc_host() != "x86_64-unknown-linux-gnu" {
+        assert!(!initial.contains("ohm.build-script-helper"), "{initial}");
+        return;
+    }
+    let command = |stderr: &str| {
+        stderr
+            .lines()
+            .find(|l| l.contains("--crate-name generator "))
+            .unwrap()
+            .to_owned()
+    };
+    let tuned = command(&initial);
+    assert_eq!(
+        initial.matches("ohm.build-script-helper").count(),
+        1,
+        "{initial}"
+    );
+    assert!(
+        tuned.contains("-Zllvm-module-flag=ohm.build-script-helper:u32:1:max"),
+        "{tuned}"
+    );
+    assert!(tuned.contains("-Ccodegen-units=1"), "{tuned}");
+    assert!(!run("build", "").contains("--crate-name generator "));
+
+    // An explicit level 0 has the same profile and symbol metadata, but
+    // disables the extra passes. Both versions should survive in the cache.
+    let options = "--config profile.dev.package.generator.opt-level=0";
+    let plain = command(&run("check", options));
+    assert!(!plain.contains("ohm.build-script-helper"), "{plain}");
+    let value = |cmd: &str, key: &str| {
+        cmd.split_whitespace()
+            .find_map(|arg| arg.strip_prefix(key))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(value(&tuned, "metadata="), value(&plain, "metadata="));
+    assert_ne!(
+        value(&tuned, "extra-filename="),
+        value(&plain, "extra-filename=")
+    );
+    for opts in ["", options] {
+        assert!(!run("build", opts).contains("--crate-name generator "));
+    }
+
+    let override_flags = p
+        .cargo("check -v -p app -Zohm-defaults=yes")
+        .env("RUSTFLAGS", "-Ccodegen-units=4")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .run();
+    let explicit = command(&String::from_utf8(override_flags.stderr).unwrap());
+    assert!(!explicit.contains("ohm.build-script-helper"), "{explicit}");
+    assert!(explicit.contains("-Ccodegen-units=4"), "{explicit}");
+
+    // A dynamic library may not have a hashed output filename.
+    let generator = p.read_file("generator/Cargo.toml");
+    p.change_file(
+        "generator/Cargo.toml",
+        &format!("{generator}\n[lib]\ncrate-type = ['rlib', 'cdylib']"),
+    );
+    let shared = command(&run("check", ""));
+    assert!(!shared.contains("ohm.build-script-helper"), "{shared}");
+    p.change_file("generator/Cargo.toml", &generator);
+
+    // A dev dependency need not be active to change the helper's role.
+    let manifest = p.read_file("Cargo.toml");
+    p.change_file(
+        "Cargo.toml",
+        &format!(
+            "{manifest}\n[dev-dependencies]\ngenlib = {{ package='generator', path='generator' }}"
+        ),
+    );
+    p.change_file(
+        "generator/src/lib.rs",
+        "pub fn value() -> u32 { util::number() + 1 }",
+    );
+    let mixed = command(&run("check", ""));
+    assert!(!mixed.contains("ohm.build-script-helper"), "{mixed}");
+}
+
+#[cargo_test(nightly, reason = "Ohm defaults require the Ohm compiler")]
+fn ohm_inlines_a_registry_build_helper_published_with_its_consumer() {
+    let metadata = |name, version, repo| {
+        format!(
+            r#"
+            [package]
+            name = "{name}"
+            version = "{version}"
+            repository = "https://example.com/{repo}"
+            edition = "2024"
+            "#
+        )
+    };
+    for (name, version, repo) in [
+        ("tables", "1.0.0", "data"),
+        ("common", "1.0.0", "other"),
+        ("older", "0.9.0", "data"),
+    ] {
+        Package::new(name, version)
+            .file("Cargo.toml", &metadata(name, version, repo))
+            .file("src/lib.rs", "pub fn value() -> u32 { 14 }")
+            .publish();
+    }
+    Package::new("data", "1.0.0")
+        .build_dep("tables", "1")
+        .build_dep("common", "1")
+        .build_dep("older", "0.9")
+        .file(
+            "Cargo.toml",
+            &(metadata("data", "1.0.0", "data")
+                + "\n[build-dependencies]\ntables = '1'\ncommon = '1'\nolder = '0.9'\n"),
+        )
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            "fn main() { assert_eq!(tables::value() + common::value() + older::value(), 42); }",
+        )
+        .publish();
+    let app = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2024"
+            [profile.dev]
+            opt-level = 1
+            [dependencies]
+            data = "1"
+            tables = { version = "1", optional = true }
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+    let run = |args: &str| {
+        let result = app
+            .cargo(&format!("{args} -v -Zohm-defaults=yes"))
+            .masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .run();
+        String::from_utf8(result.stderr).unwrap()
+    };
+    let first = run("check");
+    let marker = "ohm.build-script-helper";
+    if rustc_host() != "x86_64-unknown-linux-gnu" {
+        assert!(!first.contains(marker), "{first}");
+        return;
+    }
+    assert_eq!(first.matches(marker).count(), 1, "{first}");
+    assert!(
+        first
+            .lines()
+            .any(|line| line.contains("--crate-name tables ") && line.contains(marker)),
+        "{first}"
+    );
+    assert!(!run("build").contains("--crate-name tables "));
+    // An unrelated consumer must get a separate, unmarked copy.
+    let shared = run("check --features tables");
+    assert!(shared.contains("--crate-name tables "), "{shared}");
+    assert!(!shared.contains(marker), "{shared}");
+    assert!(!run("check").contains("--crate-name tables "));
 }

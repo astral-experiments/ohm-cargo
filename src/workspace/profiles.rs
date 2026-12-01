@@ -21,16 +21,19 @@
 //! The precedence is explained in [`ProfileMaker`].
 //! The algorithm happens within [`ProfileMaker::get_profile`].
 
-use crate::compiler::{CompileKind, CompileTarget, Unit};
+use crate::compiler::unit_graph::UnitGraph;
+use crate::compiler::{CompileKind, CompileMode, CompileTarget, Unit};
 use crate::context;
 use crate::resolver::Resolve;
 use crate::resolver::features::FeaturesFor;
 use crate::util::data_structures::{HashMap, HashSet};
 use crate::util::interning::InternedString;
-use crate::util::{CargoResult, GlobalContext, closest_msg};
-use crate::workspace::dependency::Artifact;
+use crate::util::{CargoResult, GlobalContext, VersionReqMatchMode, closest_msg};
+use crate::workspace::dependency::{Artifact, DepKind};
 use crate::workspace::parser::validate_profile;
-use crate::workspace::{PackageId, PackageIdSpec, PackageIdSpecQuery, Target, Workspace};
+use crate::workspace::{
+    Dependency, PackageId, PackageIdSpec, PackageIdSpecQuery, SourceId, Target, Workspace,
+};
 use anyhow::{Context as _, bail};
 use cargo_util::is_ci;
 use cargo_util_schemas::manifest::TomlTrimPaths;
@@ -66,7 +69,16 @@ pub struct Profiles {
     requested_profile: InternedString,
     /// The host target for rustc being used by this `Profiles`.
     rustc_host: InternedString,
+    /// Whether the compiler host and requested profile allow grouping host helpers.
+    ohm_host_helpers: bool,
+    /// Registry dependencies declared by procedural macros in this workspace.
+    workspace_macro_deps: HashMap<(SourceId, InternedString), Vec<Dependency>>,
+    /// Workspace and registry libraries used exclusively by related build scripts.
+    build_helpers: HashSet<PackageId>,
 }
+
+pub(crate) const OHM_MACRO_HELPER: &str = "-Zllvm-module-flag=ohm.proc-macro-helper:u32:1:max";
+pub(crate) const OHM_MACRO_HELPER_OFF: &str = "-Zllvm-module-flag=ohm.proc-macro-helper:u32:0:max";
 
 impl Profiles {
     pub fn new(ws: &Workspace<'_>, requested_profile: InternedString) -> CargoResult<Profiles> {
@@ -88,6 +100,9 @@ impl Profiles {
             original_profiles: profiles.clone(),
             requested_profile,
             rustc_host,
+            ohm_host_helpers: false,
+            workspace_macro_deps: HashMap::default(),
+            build_helpers: HashSet::default(),
         };
 
         Self::add_root_profiles(
@@ -118,7 +133,44 @@ impl Profiles {
         // Verify that the requested profile is defined *somewhere*.
         // This simplifies the API (no need for CargoResult), and enforces
         // assumptions about how config profiles are loaded.
-        profile_makers.get_profile_maker(&requested_profile)?;
+        let maker = profile_makers.get_profile_maker(&requested_profile)?;
+        profile_makers.ohm_host_helpers = gctx.cli_unstable().ohm_defaults()
+            && rustc_host == "x86_64-unknown-linux-gnu"
+            && maker.can_group_host_helpers();
+        if profile_makers.ohm_host_helpers {
+            // Keep the same budget across commands and across direct and transitive
+            // uses of a library. Exclude paths that also appear as normal or dev
+            // dependencies, even if those declarations happen to be inactive.
+            let mut build_paths = HashSet::default();
+            let mut other_paths = HashSet::default();
+            for dep in ws.members().flat_map(|member| member.dependencies()) {
+                if dep.source_id().is_path() {
+                    if dep.kind() == DepKind::Build {
+                        build_paths.insert(dep.source_id());
+                    } else {
+                        other_paths.insert(dep.source_id());
+                    }
+                }
+            }
+            for pkg in ws.members().map(|m| m.package_id()) {
+                if build_paths.contains(&pkg.source_id()) && !other_paths.contains(&pkg.source_id())
+                {
+                    profile_makers.build_helpers.insert(pkg);
+                }
+            }
+
+            for member in ws.members().filter(|p| p.proc_macro()) {
+                for dep in member.dependencies() {
+                    if dep.kind() == DepKind::Normal && dep.source_id().is_registry() {
+                        profile_makers
+                            .workspace_macro_deps
+                            .entry((dep.source_id(), dep.package_name()))
+                            .or_default()
+                            .push(dep.clone());
+                    }
+                }
+            }
+        }
         Ok(profile_makers)
     }
 
@@ -288,6 +340,72 @@ impl Profiles {
         })
     }
 
+    /// Whether this unit is in a host subtree where Ohm may group registry libraries.
+    pub(crate) fn in_macro_helper_tree(&self, unit_for: UnitFor) -> bool {
+        self.ohm_host_helpers && unit_for.proc_macro_helper && unit_for.is_for_host()
+    }
+
+    /// Find registry libraries used only by build scripts from the same release.
+    /// The manifest repository is a hint for code generation and confers no trust.
+    pub(crate) fn select_registry_build_helpers(&mut self, graph: &UnitGraph, roots: &[Unit]) {
+        if !self.ohm_host_helpers {
+            return;
+        }
+        self.build_helpers
+            .retain(|pkg| !pkg.source_id().is_registry());
+
+        let same_release = |script: &Unit, dep: &Unit| {
+            let parent = script.pkg.package_id();
+            let helper = dep.pkg.package_id();
+            let repository = &script.pkg.manifest().metadata().repository;
+            parent != helper
+                && parent.source_id() == helper.source_id()
+                && parent.version() == helper.version()
+                && repository.as_deref().is_some_and(|s| !s.trim().is_empty())
+                && repository == &dep.pkg.manifest().metadata().repository
+        };
+        let script = |u: &Unit| {
+            u.target.is_custom_build()
+                && u.mode == CompileMode::Build
+                && u.pkg.package_id().source_id().is_registry()
+        };
+        let mut helpers = HashSet::default();
+        for (parent, deps) in graph.iter().filter(|(u, _)| script(u)) {
+            for dep in deps {
+                if same_release(parent, &dep.unit) {
+                    helpers.insert(dep.unit.pkg.package_id());
+                }
+            }
+        }
+        if helpers.is_empty() {
+            return;
+        }
+
+        // A package can have several units. Exclude it if requested directly
+        // or if any unit in this graph also uses it for another purpose.
+        for root in roots {
+            helpers.remove(&root.pkg.package_id());
+        }
+        for (parent, deps) in graph {
+            for dep in deps {
+                let pkg = dep.unit.pkg.package_id();
+                if helpers.contains(&pkg) && !(script(parent) && same_release(parent, &dep.unit)) {
+                    helpers.remove(&pkg);
+                }
+            }
+        }
+        self.build_helpers.extend(helpers);
+    }
+
+    /// Whether the level-1 dev profile permits grouping this build helper.
+    pub(crate) fn is_build_helper(&self, pkg: PackageId) -> bool {
+        self.build_helpers.contains(&pkg)
+            && !self
+                .get_profile_maker(&self.requested_profile)
+                .unwrap()
+                .has_package_override(pkg)
+    }
+
     /// Retrieves the profile for a target.
     /// `is_member` is whether or not this package is a member of the
     /// workspace.
@@ -301,6 +419,30 @@ impl Profiles {
     ) -> Profile {
         let maker = self.get_profile_maker(&self.requested_profile).unwrap();
         let mut profile = maker.get_profile(Some(pkg_id), is_member, unit_for.is_for_host());
+        if self.in_macro_helper_tree(unit_for)
+            && !is_local
+            && pkg_id.source_id().is_registry()
+            && !maker.has_package_override(pkg_id)
+        {
+            // When a workspace macro declares a dependency on this library,
+            // reserve the extra optimization for compatible versions. Use the
+            // same decision for all consumers, including other macros.
+            let key = (pkg_id.source_id(), pkg_id.name());
+            let optimize = self.workspace_macro_deps.get(&key).is_none_or(|deps| {
+                // A compatible prerelease may have been selected with -Zprerelease.
+                deps.iter()
+                    .any(|dep| dep.matches_id(pkg_id, VersionReqMatchMode::Prerelease))
+            });
+            // Allow rustc to separate token processing from the rest of a
+            // large helper. Smaller helpers still fit in one codegen unit.
+            profile.codegen_units = Some(if optimize { 2 } else { 1 });
+            let flag = if optimize {
+                OHM_MACRO_HELPER
+            } else {
+                OHM_MACRO_HELPER_OFF
+            };
+            profile.rustflags.push(flag.into());
+        }
 
         // Dealing with `panic=abort` and `panic=unwind` requires some special
         // treatment. Be sure to process all the various options here.
@@ -451,6 +593,39 @@ impl ProfileMaker {
     /// Note that this does not process `inherits`, the caller is responsible for that.
     fn new(default: Profile, toml: Option<TomlProfile>) -> ProfileMaker {
         ProfileMaker { default, toml }
+    }
+
+    /// Only group helpers in level-1 dev profiles without global build overrides.
+    fn can_group_host_helpers(&self) -> bool {
+        let Some(toml) = &self.toml else {
+            return false;
+        };
+        let profile = self.get_profile(None, false, true);
+        profile.root == ProfileRoot::Debug
+            && profile.rustflags.is_empty()
+            && profile.codegen_backend.is_none()
+            && matches!(profile.lto, Lto::Off | Lto::Bool(false))
+            && toml
+                .opt_level
+                .as_ref()
+                .is_some_and(|level| level.0.as_str() == "1")
+            && toml.codegen_units.is_none()
+            && toml.build_override.is_none()
+            && toml
+                .package
+                .as_ref()
+                .is_none_or(|overrides| !overrides.contains_key(&ProfilePackageSpec::All))
+    }
+
+    fn has_package_override(&self, pkg_id: PackageId) -> bool {
+        self.toml
+            .as_ref()
+            .and_then(|toml| toml.package.as_ref())
+            .is_some_and(|overrides| {
+                overrides.keys().any(
+                    |key| matches!(key, ProfilePackageSpec::Spec(spec) if spec.matches(pkg_id)),
+                )
+            })
     }
 
     /// Generates a new `Profile`.
@@ -1050,6 +1225,8 @@ pub struct UnitFor {
     /// build.rs` is `HOST=true`, `HOST_FEATURES=false` for the same reasons that
     /// foo's build script is set that way.
     host_features: bool,
+    /// A normal library dependency of a proc-macro, possibly through other libraries.
+    proc_macro_helper: bool,
     /// How Cargo processes the `panic` setting or profiles.
     panic_setting: PanicSetting,
 
@@ -1095,6 +1272,7 @@ impl UnitFor {
     /// proc macro/plugin, or test/bench).
     pub fn new_normal(root_compile_kind: CompileKind) -> UnitFor {
         UnitFor {
+            proc_macro_helper: false,
             host: false,
             host_features: false,
             panic_setting: PanicSetting::ReadProfile,
@@ -1111,6 +1289,7 @@ impl UnitFor {
     /// they want to use the features of the package they are running for.
     pub fn new_host(host_features: bool, root_compile_kind: CompileKind) -> UnitFor {
         UnitFor {
+            proc_macro_helper: false,
             host: true,
             host_features,
             // Force build scripts to always use `panic=unwind` for now to
@@ -1124,6 +1303,7 @@ impl UnitFor {
     /// A unit for a compiler plugin or their dependencies.
     pub fn new_compiler(root_compile_kind: CompileKind) -> UnitFor {
         UnitFor {
+            proc_macro_helper: false,
             host: false,
             // The feature resolver doesn't know which dependencies are
             // plugins, so for now plugins don't split features. Since plugins
@@ -1146,6 +1326,7 @@ impl UnitFor {
     /// compiler flag.
     pub fn new_test(gctx: &GlobalContext, root_compile_kind: CompileKind) -> UnitFor {
         UnitFor {
+            proc_macro_helper: false,
             host: false,
             host_features: false,
             // We're testing out an unstable feature (`-Zpanic-abort-tests`)
@@ -1214,6 +1395,9 @@ impl UnitFor {
         UnitFor {
             host: self.host || dep_for_host,
             host_features,
+            proc_macro_helper: (parent.target.proc_macro() || self.proc_macro_helper)
+                && dep_target.is_lib()
+                && !dep_target.proc_macro(),
             panic_setting,
             root_compile_kind,
             artifact_target_for_features,
@@ -1222,6 +1406,7 @@ impl UnitFor {
 
     pub fn for_custom_build(self) -> UnitFor {
         UnitFor {
+            proc_macro_helper: false,
             host: true,
             host_features: self.host_features,
             // Force build scripts to always use `panic=unwind` for now to
@@ -1234,6 +1419,7 @@ impl UnitFor {
 
     /// Set the artifact compile target for use in features using the given `artifact`.
     pub(crate) fn with_artifact_features(mut self, artifact: &Artifact) -> UnitFor {
+        self.proc_macro_helper = false;
         self.artifact_target_for_features = artifact.target().and_then(|t| t.to_compile_target());
         self
     }
@@ -1243,6 +1429,7 @@ impl UnitFor {
         mut self,
         kind: Option<CompileKind>,
     ) -> UnitFor {
+        self.proc_macro_helper = false;
         self.artifact_target_for_features = kind.and_then(|kind| match kind {
             CompileKind::Host => None,
             CompileKind::Target(triple) => Some(triple),
