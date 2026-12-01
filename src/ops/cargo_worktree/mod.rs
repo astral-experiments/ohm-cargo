@@ -36,50 +36,6 @@ pub struct WorktreeOptions {
 /// after that validation, rather than exposing an unvalidated donor executable.
 pub fn worktree_add(gctx: &GlobalContext, opts: &WorktreeOptions) -> CargoResult<()> {
     let donor = Workspace::new(&opts.manifest_path, gctx)?;
-    crate::util::ensure_git_initialized();
-    let repo = git2::Repository::discover(donor.root())
-        .context("`cargo worktree` requires a Git working tree")?;
-    let git_root = repo
-        .workdir()
-        .context("cannot seed from a bare repository")?;
-    let git_root = git_root.canonicalize()?;
-    let destination = new_storage_path(&opts.path, gctx.cwd())?;
-    ensure_absent(&destination, "worktree destination")?;
-    ensure!(
-        !destination.starts_with(&git_root) && !git_root.starts_with(&destination),
-        "the new worktree must be outside the source worktree"
-    );
-
-    let manifest = donor.root_manifest().canonicalize()?;
-    let manifest = destination.join(manifest.strip_prefix(&git_root)?);
-    let target = match &opts.target_dir {
-        Some(path) => new_storage_path(path, gctx.cwd())?,
-        None => manifest.parent().unwrap().join("target"),
-    };
-    ensure_absent(&target, "destination target directory")?;
-    for protected in [
-        git_root.clone(),
-        donor.target_dir().into_path_unlocked(),
-        donor.build_dir().into_path_unlocked(),
-        donor.configured_build_dir().into_path_unlocked(),
-    ] {
-        let protected = physical_storage_path(&protected, gctx.cwd())?;
-        ensure!(
-            !destination.starts_with(&protected) && !protected.starts_with(&destination),
-            "worktree destination overlaps source storage: {}",
-            protected.display()
-        );
-        ensure!(
-            !target.starts_with(&protected) && !protected.starts_with(&target),
-            "destination target directory overlaps source storage: {}",
-            protected.display()
-        );
-    }
-    ensure!(
-        !destination.starts_with(&target),
-        "destination target directory must not contain the new worktree"
-    );
-
     let mut git = ProcessBuilder::new("git");
     // A Git hook can export the calling repository's location and object database.
     for variable in [
@@ -92,7 +48,60 @@ pub fn worktree_add(gctx: &GlobalContext, opts: &WorktreeOptions) -> CargoResult
     ] {
         git.env_remove(variable);
     }
-    git.arg("-C").arg(&git_root).args(&["worktree", "add"]);
+    // Start both Git commands at the workspace. With core.worktree, Git can
+    // report a root from which it would discover an enclosing repository.
+    git.cwd(donor.root())
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1");
+    let output = git
+        .clone()
+        .args(&["rev-parse", "--show-toplevel"])
+        .exec_with_output()
+        .context("`cargo worktree` requires a Git working tree")?;
+    // Drop Git's record terminator, preserving any newline in the directory name.
+    let root = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    let git_root = cargo_util::paths::bytes2path(root)?.canonicalize()?;
+    let destination = resolve_parent_dirs(&opts.path, gctx.cwd())?;
+    ensure_absent(&destination, "worktree destination")?;
+    ensure!(
+        !destination.starts_with(&git_root) && !git_root.starts_with(&destination),
+        "the new worktree must be outside the source worktree"
+    );
+
+    let target = opts
+        .target_dir
+        .as_deref()
+        .map(|path| resolve_parent_dirs(path, gctx.cwd()))
+        .transpose()?;
+    if let Some(target) = &target {
+        ensure_absent(target, "destination target directory")?;
+        ensure!(
+            !destination.starts_with(target),
+            "destination target directory must not contain the new worktree"
+        );
+    }
+    for protected in [
+        git_root.clone(),
+        donor.target_dir().into_path_unlocked(),
+        donor.build_dir().into_path_unlocked(),
+        donor.configured_build_dir().into_path_unlocked(),
+    ] {
+        let protected = physical_storage_path(&protected, gctx.cwd())?;
+        ensure!(
+            !destination.starts_with(&protected) && !protected.starts_with(&destination),
+            "worktree destination overlaps source storage: {}",
+            protected.display()
+        );
+        if let Some(target) = &target {
+            ensure!(
+                !target.starts_with(&protected) && !protected.starts_with(target),
+                "destination target directory overlaps source storage: {}",
+                protected.display()
+            );
+        }
+    }
+
+    git.args(&["worktree", "add"]);
     if let Some(branch) = &opts.branch {
         git.arg("-b").arg(branch);
     }
@@ -106,24 +115,46 @@ pub fn worktree_add(gctx: &GlobalContext, opts: &WorktreeOptions) -> CargoResult
     }
     git.exec()?;
 
-    let seed = || -> CargoResult<Seeded> {
+    let seed = || -> CargoResult<(Seeded, PathBuf)> {
+        // The selected package can belong to a different workspace in this checkout.
+        let package_dir = directory_in_worktree(
+            opts.manifest_path.parent().unwrap(),
+            &git_root,
+            &destination,
+        )?
+        .context("package manifest is outside the source repository")?;
+        let manifest = package_dir.join(opts.manifest_path.file_name().unwrap());
+        ensure_plain_descendants(&destination, &package_dir)?;
+        // Cargo discovers configuration from the invocation directory, including a workspace member.
+        let config_dir = match directory_in_worktree(gctx.cwd(), &git_root, &destination)? {
+            Some(directory) => directory,
+            None => directory_in_worktree(donor.root(), &git_root, &destination)?
+                .context("workspace manifest is outside the source repository")?,
+        };
+        let recipient_gctx = gctx.for_worktree(&config_dir)?;
+        let mut recipient = Workspace::new(&manifest, &recipient_gctx)?;
+        let workspace_dir = recipient.root().canonicalize()?;
+        ensure_plain_descendants(&destination, &workspace_dir)
+            .context("workspace root must be a directory inside the new worktree")?;
         // The selected commit may itself contain a target directory. Do not adopt it.
-        ensure_plain_descendants(&destination, manifest.parent().unwrap())?;
+        let target = target.unwrap_or_else(|| workspace_dir.join("target"));
         ensure!(
             donor.canonical_build_path(&target) == target,
             "destination target directory changed through a checked-out symlink"
         );
         ensure_absent(&target, "destination target directory")?;
-        let mut recipient = Workspace::new(&manifest, gctx)?;
         recipient.set_target_dir(Filesystem::new(target.clone()));
-        if gctx.cli_unstable().ohm_worktree_seeds() && donor.shared_registry_cache_enabled() {
-            return seed_shared_build(&donor, &recipient);
+        if [&donor, &recipient].into_iter().all(|ws| {
+            ws.gctx().cli_unstable().ohm_worktree_seeds() && ws.shared_registry_cache_enabled()
+        }) && let Some(seeded) = seed_shared_build(&donor, &recipient)?
+        {
+            return Ok((seeded, target));
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         register_created_target(&recipient, PrivateBuildLease::acquire(&recipient, false))?;
-        Ok(Seeded::default())
+        Ok((Seeded::default(), target))
     };
-    let seeded = seed().with_context(|| {
+    let (seeded, target) = seed().with_context(|| {
         format!(
             "worktree was created at {}, but build-state seeding failed",
             destination.display()
@@ -171,6 +202,52 @@ pub fn worktree_add(gctx: &GlobalContext, opts: &WorktreeOptions) -> CargoResult
     Ok(())
 }
 
+/// Maps a directory in the source repository into the selected checkout, following local aliases.
+fn directory_in_worktree(
+    directory: &Path,
+    git_root: &Path,
+    destination: &Path,
+) -> CargoResult<Option<PathBuf>> {
+    let mut recipient: Option<PathBuf> = None;
+    let parents = directory.ancestors().collect::<Vec<_>>();
+    for directory in parents.into_iter().rev() {
+        let path = if let Some(parent) = &recipient {
+            let path = parent.join(directory.iter().next_back().unwrap());
+            // An alias local to the donor may be absent in a fresh Git checkout.
+            if directory.is_symlink()
+                && path
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            {
+                destination.join(directory.canonicalize()?.strip_prefix(git_root)?)
+            } else {
+                path
+            }
+        } else {
+            // The caller can reach the Git repository through an external directory alias.
+            let physical = directory.canonicalize()?;
+            let Ok(relative) = physical.strip_prefix(git_root) else {
+                continue;
+            };
+            destination.join(relative)
+        };
+        let physical = if path.is_symlink() {
+            path.canonicalize()?
+        } else {
+            // A donor-only alias can live inside a directory Git did not copy.
+            physical_storage_path(&path, destination)?
+        };
+        ensure!(
+            physical.starts_with(destination),
+            "package directory `{}` is outside the new worktree `{}`",
+            physical.display(),
+            destination.display()
+        );
+        recipient = Some(physical);
+    }
+    Ok(recipient)
+}
+
 #[derive(Default)]
 struct Seeded {
     files: u64,
@@ -184,13 +261,16 @@ struct Seeded {
 ///
 /// Consumer leases protect legacy and scoped registry references without stopping
 /// builds in other worktrees. The new recipient cannot be another seeding operation's donor.
-fn seed_shared_build(donor: &Workspace<'_>, recipient: &Workspace<'_>) -> CargoResult<Seeded> {
+fn seed_shared_build(
+    donor: &Workspace<'_>,
+    recipient: &Workspace<'_>,
+) -> CargoResult<Option<Seeded>> {
     let shared_root = donor.canonical_build_path(donor.configured_build_dir().as_path_unlocked());
-    ensure!(
-        shared_root
-            == recipient.canonical_build_path(recipient.configured_build_dir().as_path_unlocked()),
-        "worktree seeding requires the same separate build directory in both worktrees"
-    );
+    if shared_root
+        != recipient.canonical_build_path(recipient.configured_build_dir().as_path_unlocked())
+    {
+        return Ok(None);
+    }
     let _consumer = crate::workspace::build_cache_gc_lease::ConsumerLease::acquire(&shared_root)?;
     let _donor_guard = PrivateBuildLease::acquire(donor, true)?;
     let _recipient_guard = PrivateBuildLease::acquire(recipient, true)?;
@@ -210,6 +290,10 @@ fn seed_shared_build(donor: &Workspace<'_>, recipient: &Workspace<'_>) -> CargoR
     {
         tracing::debug!(?error, "could not register shared build root");
     }
+    let proc_macro_trust = match donor.gctx().cli_unstable().ohm_proc_macro_trust {
+        OhmProcMacroTrust::All => recipient.gctx().cli_unstable().ohm_proc_macro_trust,
+        trust => trust,
+    };
     for profile in &profiles {
         ensure_plain_descendants(&source_root, profile)?;
         ensure_regular(&profile.join(".cargo-build-lock"))?;
@@ -219,7 +303,7 @@ fn seed_shared_build(donor: &Workspace<'_>, recipient: &Workspace<'_>) -> CargoR
             continue;
         }
         ensure_plain_descendants(profile, &source)?;
-        if !seed_policy_allows(&source, donor.gctx().cli_unstable().ohm_proc_macro_trust)? {
+        if !seed_policy_allows(&source, proc_macro_trust)? {
             seeded.skipped_profiles += 1;
             continue;
         }
@@ -251,7 +335,7 @@ fn seed_shared_build(donor: &Workspace<'_>, recipient: &Workspace<'_>) -> CargoR
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     register_created_target(recipient, Ok(_recipient_guard))?;
-    Ok(seeded)
+    Ok(Some(seeded))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -407,6 +491,7 @@ fn clone_tree(
         let ty = entry.file_type()?;
         if text.ends_with("-working")
             || text == crate::compiler::OHM_WORKTREE_CLIPPY_DIRECTORY
+            || text == crate::compiler::OHM_WORKTREE_LOCAL_SBOM
             || text == ".cargo-workspace-lock"
             || text == ".lock"
             || text.ends_with(".rlink")
@@ -512,7 +597,8 @@ fn relocate_dep_info(path: &Path, old_prefix: &Path, new_prefix: &Path) -> Cargo
         fs::remove_file(path)?;
         return Ok(false);
     };
-    let mut changed = false;
+    // Rewrite older observer records as incomplete even when no paths need rebasing.
+    let mut changed = info.observer.is_some();
     for (kind, path, _) in &mut info.files {
         if *kind == DepInfoPathType::BuildRootRelative
             && let Ok(relative) = path.strip_prefix(old_prefix)
@@ -567,8 +653,8 @@ fn physical_storage_path(path: &Path, cwd: &Path) -> CargoResult<PathBuf> {
     Ok(realpath(&physical)?)
 }
 
-/// Resolves the parent while preserving the final entry for the absence check.
-fn new_storage_path(path: &Path, cwd: &Path) -> CargoResult<PathBuf> {
+/// Resolves the parent directories and preserves the final directory entry.
+fn resolve_parent_dirs(path: &Path, cwd: &Path) -> CargoResult<PathBuf> {
     let path = cwd.join(path);
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => Ok(physical_storage_path(parent, cwd)?.join(name)),

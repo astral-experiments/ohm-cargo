@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::prelude::*;
-use cargo_test_support::{Execs, Project, git, paths, str};
+use cargo_test_support::{Execs, Project, git, paths, project, str};
 
 fn seeded_cargo(project: &Project, command: &str) -> Execs {
     // Packaged Ohm exercises bare commands; other test builds opt into its defaults.
@@ -26,6 +26,55 @@ fn seeded_cargo(project: &Project, command: &str) -> Execs {
         .env_remove("CARGO_UNSTABLE_OHM_PROC_MACRO_TRUST")
         .env_remove("CARGO_TARGET_DIR");
     cargo
+}
+
+#[cargo_test]
+fn coverage_uses_source_paths_from_the_checkout() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            cargo-features = ["profile-rustflags"]
+            [package]
+            name = "coverage-paths"
+            version = "0.1.0"
+            edition = "2021"
+            [profile.covered]
+            inherits = "dev"
+            rustflags = ["@coverage.rsp"]
+        "#,
+        )
+        .file("coverage.rsp", "-Cinstrument-coverage\n")
+        .file("src/lib.rs", "pub fn covered() -> u8 { 1 }")
+        .build();
+    for (profile, flags, remapped) in [
+        ("dev", "-Cinstrument-coverage", false),
+        ("dev", "--codegen instrument_coverage=yes", false),
+        (
+            "dev",
+            "-Cinstrument-coverage -C instrument-coverage=no",
+            true,
+        ),
+        ("covered", "", false),
+    ] {
+        let mut check = p.cargo("-Zohm-defaults=no -Zohm-worktree-seeds check -v");
+        check
+            .arg("--profile")
+            .arg(profile)
+            .masquerade_as_nightly_cargo(&[
+                "ohm-defaults",
+                "ohm-worktree-seeds",
+                "profile-rustflags",
+            ])
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env("RUSTFLAGS", flags);
+        if remapped {
+            check.with_stderr_contains("[..]-Zremap-cwd-prefix=[..]");
+        } else {
+            check.with_stderr_does_not_contain("[..]-Zremap-cwd-prefix=[..]");
+        }
+        check.run();
+    }
 }
 
 /// Reuse-specific assertions require a clone-capable test filesystem.
@@ -84,6 +133,51 @@ fn binary(workspace: &Path) -> PathBuf {
     workspace
         .join("target/debug")
         .join(format!("foo{}", std::env::consts::EXE_SUFFIX))
+}
+
+#[cfg(unix)]
+#[cargo_test(nightly, reason = "worktree seed preparation uses checksum freshness")]
+fn seed_markers_replace_symlinks() {
+    let donor = git::new("donor", |p| {
+        p.file("src/lib.rs", "pub fn value() {}")
+            .file(
+                "build.rs",
+                r#"fn main() { println!("cargo:rerun-if-changed=input"); }"#,
+            )
+            .file("input", "first")
+    });
+    let build = || {
+        seeded_cargo(
+            &donor,
+            "-Zohm-shared-registry-cache -Zohm-worktree-seeds=yes build --lib",
+        )
+        .run();
+    };
+    build();
+
+    let namespace = workspace_caches().pop().unwrap();
+    let result = walkdir::WalkDir::new(&namespace)
+        .into_iter()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name() == ".ohm-worktree-result-v1")
+        .unwrap()
+        .into_path();
+    let sentinel = paths::root().join("sentinel");
+    fs::write(&sentinel, "original").unwrap();
+    let markers = [namespace.join(".ohm-worktree-seed-v7"), result];
+    let contents = markers.each_ref().map(|p| fs::read(p).unwrap());
+    for marker in &markers {
+        fs::remove_file(marker).unwrap();
+        std::os::unix::fs::symlink(&sentinel, marker).unwrap();
+    }
+    donor.change_file("input", "second");
+    build();
+
+    assert_eq!(fs::read(&sentinel).unwrap(), b"original");
+    for (marker, expected) in markers.iter().zip(contents) {
+        assert!(marker.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read(marker).unwrap(), expected);
+    }
 }
 
 #[cargo_test(
@@ -158,6 +252,308 @@ fn creates_a_worktree_without_a_previous_build() {
     );
     assert_eq!(donor_repo.head().unwrap().target(), original_head);
     assert!(destination.join(".git").is_file());
+}
+
+#[cargo_test]
+fn loads_registry_configuration_from_the_selected_revision() {
+    let manifest = r#"
+        [package]
+        name = "app"
+        version = "0.1.0"
+        edition = "2024"
+
+        [dependencies]
+        dep = { path = "dep", version = "0.1.0", registry = "selected" }
+    "#;
+    let (donor, repo) = git::new_repo("donor", |p| {
+        p.file("Cargo.toml", manifest)
+            .file("src/lib.rs", "")
+            .file(
+                "dep/Cargo.toml",
+                &cargo_test_support::basic_manifest("dep", "0.1.0"),
+            )
+            .file("dep/src/lib.rs", "")
+            .file(
+                ".cargo/config.toml",
+                r#"[registries.selected]
+index = "sparse+https://selected.invalid/index/"
+"#,
+            )
+    });
+    let selected = repo.head().unwrap().target().unwrap();
+    fs::write(
+        donor.root().join("Cargo.toml"),
+        cargo_test_support::basic_manifest("app", "0.1.0"),
+    )
+    .unwrap();
+    fs::remove_file(donor.root().join(".cargo/config.toml")).unwrap();
+    git::add(&repo);
+    git::commit(&repo);
+
+    let child = paths::root().join("child");
+    seeded_cargo(&donor, "worktree add --detach")
+        .arg(&child)
+        .arg(selected.to_string())
+        .run();
+    donor.cargo("check --offline").cwd(child).run();
+}
+
+#[cargo_test]
+fn discovers_worktree_configuration_from_the_calling_member() {
+    let (donor, _) = git::new_repo("donor", |p| {
+        p.file("Cargo.toml", "[workspace]\nmembers = ['app', 'dep']\nresolver = '3'\n")
+            .file("app/Cargo.toml", &format!(
+                "{}\n[dependencies]\ndep = {{ path = '../dep', version = '0.1.0', registry = 'local' }}\n",
+                cargo_test_support::basic_manifest("app", "0.1.0")
+            ))
+            .file("app/src/lib.rs", "")
+            .file("app/.cargo/config.toml", "[registries.local]\nindex = 'sparse+https://local.invalid/'\n")
+            .file("dep/Cargo.toml", &cargo_test_support::basic_manifest("dep", "0.1.0"))
+            .file("dep/src/lib.rs", "")
+    });
+    let child = paths::root().join("child");
+    seeded_cargo(&donor, "worktree add --detach")
+        .cwd(donor.root().join("app"))
+        .arg(&child)
+        .run();
+    donor.cargo("check --offline").cwd(child.join("app")).run();
+}
+
+#[cargo_test]
+fn rediscovers_the_workspace_from_the_selected_manifest() {
+    let (donor, repo) = git::new_repo("donor", |p| {
+        p.no_manifest()
+            .file(
+                "app/Cargo.toml",
+                &cargo_test_support::basic_manifest("app", "1.0.0"),
+            )
+            .file("app/src/lib.rs", "")
+    });
+    let standalone = repo.head().unwrap().target().unwrap();
+    fs::write(
+        donor.root().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\n",
+    )
+    .unwrap();
+    git::add(&repo);
+    let grouped = git::commit(&repo);
+    let child = paths::root().join("standalone");
+    donor
+        .cargo("-Zohm-defaults worktree add --detach --manifest-path")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .arg(donor.root().join("app/Cargo.toml"))
+        .arg(&child)
+        .arg(standalone.to_string())
+        .with_stderr_contains("[..] [ROOT]/standalone/app/target")
+        .run();
+    donor
+        .cargo("-Zohm-defaults worktree add --detach")
+        .cwd(child.join("app"))
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .arg(paths::root().join("grouped"))
+        .arg(grouped.to_string())
+        .with_stderr_contains("[..] [ROOT]/grouped/target")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn accepts_an_in_tree_alias_for_the_selected_workspace_root() {
+    let (donor, repo) = git::new_repo("donor", |p| {
+        p.no_manifest()
+            .file(
+                "app/Cargo.toml",
+                "[package]\nname='app'\nversion='1.0.0'\nworkspace='../workspace'\n",
+            )
+            .file("app/src/lib.rs", "")
+            .file("group/Cargo.toml", "[workspace]\nmembers=['../app']\n")
+    });
+    std::os::unix::fs::symlink("group", donor.root().join("workspace")).unwrap();
+    git::add(&repo);
+    git::commit(&repo);
+    donor
+        .cargo("-Zohm-defaults worktree add --detach --manifest-path")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .arg(donor.root().join("app/Cargo.toml"))
+        .arg(paths::root().join("child"))
+        .with_stderr_contains("[..] [ROOT]/child/group/target")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn keeps_the_package_root_of_a_symlinked_manifest() {
+    let (donor, repo) = git::new_repo("donor", |p| p.file("src/lib.rs", ""));
+    let root = donor.root();
+    fs::create_dir(root.join("templates")).unwrap();
+    fs::rename(root.join("Cargo.toml"), root.join("templates/package.toml")).unwrap();
+    std::os::unix::fs::symlink("templates/package.toml", root.join("Cargo.toml")).unwrap();
+    git::add(&repo);
+    git::commit(&repo);
+
+    let child = paths::root().join("child");
+    donor
+        .cargo("-Zohm-defaults worktree add --detach")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .arg(&child)
+        .run();
+    donor.cargo("check").cwd(child).run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn follows_package_directories_in_the_selected_commit() {
+    let (donor, repo) = git::new_repo("donor", |p| {
+        p.no_manifest()
+            .file(
+                "first/Cargo.toml",
+                &cargo_test_support::basic_manifest("app", "1.0.0"),
+            )
+            .file("first/src/lib.rs", "")
+    });
+    let root = donor.root();
+    let current = root.join("current");
+    std::os::unix::fs::symlink("first", &current).unwrap();
+    git::add(&repo);
+    let first = git::commit(&repo);
+    fs::rename(root.join("first"), root.join("second")).unwrap();
+    fs::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink("second", &current).unwrap();
+    git::add(&repo);
+    git::commit(&repo);
+
+    let child = paths::root().join("child");
+    donor
+        .cargo("-Zohm-defaults worktree add --detach --manifest-path")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .arg(current.join("Cargo.toml"))
+        .arg(&child)
+        .arg(first.to_string())
+        .run();
+    donor
+        .cargo("check --manifest-path")
+        .arg(child.join("current/Cargo.toml"))
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn maps_a_donor_only_directory_alias_into_the_worktree() {
+    let donor = git::new("donor", |p| p.file("src/lib.rs", ""));
+    let local = donor.root().join("local");
+    fs::create_dir(&local).unwrap();
+    std::os::unix::fs::symlink("..", local.join("package")).unwrap();
+
+    donor
+        .cargo("-Zohm-defaults worktree add --detach --manifest-path")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .arg(local.join("package/Cargo.toml"))
+        .arg(paths::root().join("child"))
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn rejects_a_package_directory_pointing_back_to_the_donor() {
+    let (donor, repo) = git::new_repo("donor", |p| p.file("src/lib.rs", ""));
+    let alias = donor.root().join("current");
+    std::os::unix::fs::symlink(donor.root(), &alias).unwrap();
+    git::add(&repo);
+    git::commit(&repo);
+
+    donor
+        .cargo("-Zohm-defaults worktree add --detach --manifest-path")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .arg(alias.join("Cargo.toml"))
+        .arg(paths::root().join("child"))
+        .with_status(101)
+        .with_stderr_contains("[..]outside the new worktree[..]")
+        .run();
+    assert!(!donor.root().join("target").exists());
+}
+
+#[cargo_test]
+fn discovers_a_nested_package_in_a_sha256_repository() {
+    let root = paths::root().join("donor");
+    let donor = project()
+        .at(root.join("nested"))
+        .file("src/lib.rs", "pub fn from_donor() {}")
+        .build();
+    donor
+        .process("git")
+        .cwd(&root)
+        .args(&["init", "--object-format=sha256"])
+        .run();
+    donor.process("git").args(&["add", "."]).run();
+    donor
+        .process("git")
+        .args(&[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "initial",
+        ])
+        .run();
+    let destination = paths::root().join("child");
+    donor
+        .cargo("-Zohm-defaults worktree add --detach")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .env("GIT_CEILING_DIRECTORIES", &root)
+        .arg(&destination)
+        .run();
+    assert_eq!(
+        fs::read(destination.join("nested/src/lib.rs")).unwrap(),
+        fs::read(donor.root().join("src/lib.rs")).unwrap()
+    );
+}
+
+#[cargo_test]
+fn worktree_add_uses_the_repository_discovered_from_the_package() {
+    let enclosing = git::new("outer", |p| {
+        p.no_manifest()
+            .file(".gitignore", "/selected/\n")
+            .file(
+                "package/Cargo.toml",
+                &cargo_test_support::basic_manifest("enclosing", "1.0.0"),
+            )
+            .file("package/src/lib.rs", "")
+    });
+    let (donor, repo) = git::new_repo("outer/selected", |p| {
+        p.no_manifest()
+            .file(
+                "package/Cargo.toml",
+                &cargo_test_support::basic_manifest("selected", "1.0.0"),
+            )
+            .file("package/src/lib.rs", "")
+    });
+    let expected_head = repo.head().unwrap().target();
+    drop(repo);
+    let package = donor.root().join("package");
+    fs::rename(donor.root().join(".git"), package.join(".git")).unwrap();
+    donor
+        .process("git")
+        .cwd(&package)
+        .args(&["config", "core.worktree", "../.."])
+        .run();
+
+    let child = paths::root().join("child");
+    enclosing
+        .cargo("-Zohm-defaults worktree add --detach --manifest-path")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .arg(package.join("Cargo.toml"))
+        .arg(&child)
+        .run();
+    assert_eq!(
+        git2::Repository::open(&child)
+            .unwrap()
+            .head()
+            .unwrap()
+            .target(),
+        expected_head
+    );
 }
 
 #[cargo_test]
@@ -1138,6 +1534,51 @@ fn retargeted_source_symlinks_are_revalidated_in_the_new_worktree() {
         .process(donor.bin("foo"))
         .with_stdout_data("donor\n")
         .run();
+}
+
+#[cargo_test(
+    nightly,
+    reason = "worktree seeds use checksum freshness and cwd remapping"
+)]
+fn seeded_sbom_uses_the_recipients_package_ids() {
+    let donor = git::new("donor", |p| {
+        p.file("src/lib.rs", "pub fn read() {}").file(
+            "src/main.rs",
+            "extern crate foo; fn main() { foo::read(); }",
+        )
+    });
+    let build = |root: &Path| {
+        let mut cargo = seeded_cargo(&donor, "-Zsbom build -v");
+        cargo
+            .masquerade_as_nightly_cargo(&["ohm-defaults", "sbom"])
+            .env("CARGO_BUILD_SBOM", "true")
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .cwd(root);
+        cargo
+    };
+    build(&donor.root()).run();
+    let child = paths::root().join("child");
+    let output = seeded_cargo(&donor, "worktree add -b charlie/child")
+        .arg(&child)
+        .run();
+    let seeded = seed_was_imported(&output);
+    for root in [&child, &child, &donor.root()] {
+        let mut cargo = build(root);
+        if seeded {
+            cargo.with_stderr_does_not_contain("[COMPILING] foo [..]");
+        }
+        cargo.run();
+        let mut file = binary(root).into_os_string();
+        file.push(".cargo-sbom.json");
+        let sbom: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        let prefix = format!("path+{}#", url::Url::from_file_path(root).unwrap());
+        for krate in sbom["crates"].as_array().unwrap() {
+            assert!(
+                krate["id"].as_str().unwrap().starts_with(&prefix),
+                "{krate}"
+            );
+        }
+    }
 }
 
 #[cargo_test(
