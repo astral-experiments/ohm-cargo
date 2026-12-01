@@ -943,6 +943,17 @@ pub(crate) fn existing_unit_is_fresh(
     ))
 }
 
+/// Whether rustc could see both `foo.rs` and `foo/mod.rs` for a recorded input.
+fn has_competing_module_path(path: &Path) -> bool {
+    // Match rustc's existence check even when a candidate is a directory.
+    path.extension().is_some_and(|ext| ext == "rs")
+        && (path.with_extension("").join("mod.rs").exists()
+            || (path.ends_with("mod.rs")
+                && path
+                    .parent()
+                    .is_some_and(|dir| dir.with_extension("rs").exists())))
+}
+
 /// Whether an existing check root can keep its established dependency graph.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExistingCheckRoot {
@@ -1816,7 +1827,9 @@ impl LocalFingerprint {
                     let manifest_value = pkg.manifest().metadata().env_var(key);
                     let current = if let Some(value) = manifest_value.as_deref() {
                         Some(OsStr::new(value))
-                    } else if worktree_seed && key == "CARGO_MANIFEST_DIR" {
+                    } else if key == super::OHM_WORKTREE_SOURCE_PATHS
+                        || (worktree_seed && key == "CARGO_MANIFEST_DIR")
+                    {
                         Some(pkg.root().as_os_str())
                     } else if worktree_seed && key == "CARGO_MANIFEST_PATH" {
                         Some(pkg.manifest_path().as_os_str())
@@ -2881,10 +2894,10 @@ fn calculate_normal(
     if super::unit_uses_ohm_shared_stages(build_runner, unit) {
         "ohm-shared-stages-v1".hash(&mut config);
     }
-    if super::unit_uses_ohm_worktree_seeds(build_runner, unit) {
+    if let Some(remap) = super::worktree_seed_remap(build_runner, unit) {
         // An ordinary build must not appear prepared just because its outputs
         // were copied. This injected path mapping also changes rustc's output.
-        ("ohm-worktree-seeds", 6_u8).hash(&mut config);
+        ("ohm-worktree-seeds", remap).hash(&mut config);
     }
     if unit_consumes_public_api_hash(build_runner, unit) {
         // Older generations could miss a changed link or retain diagnostics from a failed build.
