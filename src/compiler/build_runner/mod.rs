@@ -81,6 +81,9 @@ pub(crate) struct RegistryMessageProvenance {
     compiler_search_directories: Vec<PathBuf>,
     effective_policy_context: u64,
     loader_injected: bool,
+    /// Whether rustc used neither a Cargo-supplied executable path nor an SBOM path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) independent_of_build_paths: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostic_rendering: Option<DiagnosticRendering>,
     messages: Option<CachedCompilerMessages>,
@@ -422,6 +425,8 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Registry units that actually occupy a metadata-only check dependency
     /// edge after being promoted to an already-built library.
     reused_registry_units: HashSet<Unit>,
+    /// Library check roots and the equivalent native units used by their dependents.
+    paired_library_units: HashSet<Unit>,
     /// Reused registry units which also have a consumer that genuinely needs
     /// their object code and therefore must retain their full JSON artifact.
     object_required_registry_units: HashSet<Unit>,
@@ -582,6 +587,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             }
         }
 
+        let paired_library_units = Self::pair_library_checks(&bcx.roots, &reused_registry_units);
+
         Ok(Self {
             bcx,
             context_use: None,
@@ -605,6 +612,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             terminal_check_units,
             execution_units,
             reused_test_checks: HashMap::default(),
+            paired_library_units,
             reused_registry_units,
             object_required_registry_units,
             compiler_driver_identity: OnceLock::new(),
@@ -646,13 +654,13 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         !self.reused_registry_units.is_empty()
     }
 
-    /// Conservatively checks whether every root has an existing same-profile check.
+    /// Conservatively checks whether each requested root has an existing same-profile check.
     ///
     /// A speculative graph changes dependency metadata and therefore the root's
     /// fingerprint directory. Scan only siblings in the locked workspace/profile
     /// namespace; ambiguous entries retain the complete ordinary graph probe.
-    fn ordinary_check_might_exist(&self) -> bool {
-        self.bcx.roots.iter().all(|unit| {
+    pub(super) fn check_fingerprints_might_exist(&self, roots: &[Unit]) -> bool {
+        roots.iter().all(|unit| {
             if !unit.mode.is_check() {
                 return true;
             }
@@ -729,24 +737,28 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         })
     }
 
-    /// Compiles an established ordinary check graph when it can still be reused.
+    /// Compiles a previously selected check graph when it can still be reused.
     ///
     /// Keep the package-cache and workspace locks held while validating fingerprints and
     /// executing the selected graph. Consuming the runner also releases its workspace locks
     /// before an alternative graph is prepared when this graph cannot be reused.
+    /// A saved ordinary graph can also rebuild a workspace package whose check
+    /// fingerprint was removed by `cargo clean -p`.
     #[tracing::instrument(name = "compile", skip_all)]
     pub(crate) fn compile_if_check_graph_is_reusable(
         self,
         exec: &Arc<dyn Executor>,
+        saved_ordinary_graph: bool,
     ) -> CargoResult<Option<Compilation<'gctx>>> {
         self.retry_with_shared_cache_write_locks(|runner| {
-            runner.compile_if_check_graph_is_reusable_inner(exec)
+            runner.compile_if_check_graph_is_reusable_inner(exec, saved_ordinary_graph)
         })
     }
 
     fn compile_if_check_graph_is_reusable_inner(
         mut self,
         exec: &Arc<dyn Executor>,
+        saved_ordinary_graph: bool,
     ) -> CargoResult<Option<Compilation<'gctx>>> {
         if !matches!(self.bcx.build_config.intent, UserIntent::Check { .. })
             || self.bcx.build_config.force_rebuild
@@ -762,13 +774,19 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.prepare_units()?;
 
         if self.bcx.roots.iter().any(|unit| {
-            !unit.mode.is_check() || !self.files().fingerprint_file_path(unit, "").is_file()
+            !unit.mode.is_check()
+                || (!saved_ordinary_graph
+                    && !self.files().fingerprint_file_path(unit, "").is_file())
         }) {
             return Ok(None);
         }
 
         self.prepare()?;
         custom_build::build_map(&mut self)?;
+
+        if self.registry_reuse_fallback(false)?.is_some() {
+            return Ok(None);
+        }
 
         let fine_grain_locking = self.bcx.gctx.cli_unstable().fine_grain_locking;
         let workspace_is_locked = self
@@ -786,7 +804,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
 
         let mut workspace_changed = false;
         for unit in self.bcx.roots.clone() {
-            match fingerprint::existing_check_root(&mut self, &unit)? {
+            match fingerprint::existing_check_root(&mut self, &unit, saved_ordinary_graph)? {
                 Some(fingerprint::ExistingCheckRoot::Fresh) => {}
                 Some(fingerprint::ExistingCheckRoot::WorkspaceChanged) => workspace_changed = true,
                 None => return Ok(None),
@@ -824,7 +842,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             }
         }
 
-        self.compile_prepared(exec, queue, false).map(Some)
+        self.compile_prepared(exec, queue).map(Some)
     }
 
     /// Starts compilation, waits for it to finish, and returns information
@@ -908,18 +926,17 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.prepare_units()?;
         self.prepare()?;
         custom_build::build_map(&mut self)?;
-        self.compile_prepared(exec, queue, preserve_existing_check_graph)
+        if let Some(fallback) = self.registry_reuse_fallback(preserve_existing_check_graph)? {
+            return Err(fallback.into());
+        }
+        self.compile_prepared(exec, queue)
     }
 
-    /// Executes a graph after its layouts, fingerprints, and build scripts are prepared.
-    ///
-    /// Both callers retain the package-cache lock for this method's entire execution.
-    fn compile_prepared(
-        mut self,
-        exec: &Arc<dyn Executor>,
-        mut queue: JobQueue<'gctx>,
+    /// Validate every promoted unit while retaining its locks through job execution.
+    fn registry_reuse_fallback(
+        &mut self,
         preserve_existing_check_graph: bool,
-    ) -> CargoResult<Compilation<'gctx>> {
+    ) -> CargoResult<Option<RegistryReuseNeedsFallback>> {
         let stale_registry_packages = self.stale_reused_registry_dependencies()?;
         // Even compatible native dependencies can change a root's fingerprint
         // directory. Before creating a new check graph, give an established
@@ -930,14 +947,24 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 unit.mode.is_check() && !self.files().fingerprint_file_path(unit, "").is_file()
             });
         let ordinary_check_might_exist = (!stale_registry_packages.is_empty() || new_check_graph)
-            && self.ordinary_check_might_exist();
-        if !stale_registry_packages.is_empty() || ordinary_check_might_exist {
-            return Err(RegistryReuseNeedsFallback {
-                packages: stale_registry_packages,
-                ordinary_check_might_exist,
-            }
-            .into());
-        }
+            && self.check_fingerprints_might_exist(&self.bcx.roots);
+        Ok(
+            (!stale_registry_packages.is_empty() || ordinary_check_might_exist).then_some(
+                RegistryReuseNeedsFallback {
+                    packages: stale_registry_packages,
+                    ordinary_check_might_exist,
+                },
+            ),
+        )
+    }
+
+    /// Execute a graph after its layouts, build scripts, and registry promotions are prepared.
+    /// Both callers retain the package-cache lock for this method's entire execution.
+    fn compile_prepared(
+        mut self,
+        exec: &Arc<dyn Executor>,
+        mut queue: JobQueue<'gctx>,
+    ) -> CargoResult<Compilation<'gctx>> {
         self.validate_test_check_reuse()?;
         self.check_collisions()?;
         self.compute_metadata_for_doc_units();
@@ -1577,6 +1604,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             compiler_search_directories: Vec::new(),
             effective_policy_context: Hasher::finish(&policy),
             loader_injected: false,
+            independent_of_build_paths: None,
             diagnostic_rendering: Some(self.diagnostic_rendering()),
             messages: None,
         }))
@@ -1726,6 +1754,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         let mut registry_closure_units = registry_closure_units.into_iter().collect::<Vec<_>>();
         registry_closure_units.sort_by_key(|unit| self.files().unit_hash(unit));
 
+        let mut rejected_packages = self.conflicting_check_dependencies(&registry_closure_units);
+
         // Host procedural macros, build scripts, and their dependencies have
         // independent package and build-override profiles. Check their actual
         // units too, not just the target libraries promoted by the check graph.
@@ -1774,7 +1804,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             };
             if !has_output("rlib")
                 || !has_output("rmeta")
-                || !fingerprint::existing_unit_is_fresh(self, unit)?
+                || !self.native_unit_is_fresh_for_check(unit)?
             {
                 stale_units.insert(unit.clone());
             }
@@ -1853,7 +1883,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         }
 
         if stale_units.is_empty() {
-            return Ok(HashSet::default());
+            return Ok(rejected_packages);
         }
 
         // A built parent cannot remain promoted when any dependency in its
@@ -1890,11 +1920,87 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             }
         }
 
-        Ok(stale_units
-            .into_iter()
-            .filter(|unit| self.reused_registry_units.contains(unit))
-            .map(|unit| unit.pkg.package_id())
-            .collect())
+        rejected_packages.extend(
+            stale_units
+                .into_iter()
+                .filter(|unit| self.reused_registry_units.contains(unit))
+                .map(|unit| unit.pkg.package_id()),
+        );
+        Ok(rejected_packages)
+    }
+
+    /// Rejects promoted libraries that would bring a second copy of a checked crate into rustc.
+    fn conflicting_check_dependencies(&self, built: &[Unit]) -> HashSet<PackageId> {
+        // Compare the logical library across modes. Without shared stages the two
+        // -Cmetadata values differ, but mixing those copies still splits Rust types.
+        let checked = self
+            .bcx
+            .unit_graph
+            .keys()
+            .filter(|unit| {
+                unit.mode == CompileMode::Check { test: false }
+                    && unit.target.is_linkable()
+                    && !self.is_terminal_check_unit(unit)
+            })
+            .map(|unit| (unit.pkg.package_id(), unit))
+            .into_group_map();
+        let mut pairs = Vec::new();
+        for native in built
+            .iter()
+            .filter(|unit| unit.mode == CompileMode::Build && unit.target.is_linkable())
+        {
+            for check in checked.get(&native.pkg.package_id()).into_iter().flatten() {
+                if native.kind == check.kind
+                    && native.profile == check.profile
+                    && native.features == check.features
+                {
+                    pairs.push((native, *check));
+                }
+            }
+        }
+
+        let mut rejected = HashSet::default();
+        if pairs.is_empty() {
+            return rejected;
+        }
+        for root in self.bcx.roots.iter().filter(|unit| unit.mode.is_check()) {
+            // Only --extern libraries share the caller's crate namespace. Build scripts
+            // and the libraries inside a procedural macro have separate consumers.
+            let mut visible = HashSet::default();
+            let mut built_parents = HashMap::<&Unit, Vec<&Unit>>::default();
+            let mut pending = vec![root];
+            while let Some(parent) = pending.pop() {
+                for dep in self.unit_deps(parent).iter().map(|dep| &dep.unit) {
+                    if !dep.target.is_linkable() || dep.target.proc_macro() || dep.mode.is_doc() {
+                        continue;
+                    }
+                    if parent.mode == CompileMode::Build && dep.mode == CompileMode::Build {
+                        built_parents.entry(dep).or_default().push(parent);
+                    }
+                    if visible.insert(dep) {
+                        pending.push(dep);
+                    }
+                }
+            }
+            let mut conflicts = pairs
+                .iter()
+                .filter(|(native, check)| visible.contains(native) && visible.contains(check))
+                .map(|(native, _)| *native)
+                .collect::<Vec<_>>();
+            let mut visited = HashSet::default();
+            while let Some(unit) = conflicts.pop() {
+                if !visited.insert(unit) {
+                    continue;
+                }
+                if self.reused_registry_units.contains(unit) {
+                    rejected.insert(unit.pkg.package_id());
+                }
+                if let Some(parents) = built_parents.get(unit) {
+                    conflicts.extend(parents);
+                }
+            }
+        }
+        rejected
     }
 
     /// Authenticates the compiler context and the exact cached diagnostics.
@@ -1912,11 +2018,28 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             && provenance.compiler_driver == expected.compiler_driver
             && provenance.effective_policy_context == expected.effective_policy_context
             && !provenance.loader_injected
+            // Older workspace records cannot tell us whether a build read the
+            // SBOM path, even if the current check has SBOM generation off.
+            && provenance
+                .independent_of_build_paths
+                .unwrap_or_else(|| unit.pkg.package_id().source_id().is_remote_registry())
             && provenance.messages_match(
                 &self.files().message_cache_path(unit),
                 expected.diagnostic_rendering,
             ))
         .then_some(provenance)
+    }
+
+    /// Before substituting a build for a check, revalidate module lookup in
+    /// mutable workspace sources. Registry sources are immutable.
+    fn native_unit_is_fresh_for_check(&mut self, unit: &Unit) -> CargoResult<bool> {
+        Ok(fingerprint::existing_unit_is_fresh(self, unit)?
+            && (unit.pkg.package_id().source_id().is_remote_registry()
+                || fingerprint::module_paths_unambiguous(
+                    unit.pkg.root(),
+                    &self.files().build_root(unit),
+                    &fingerprint::dep_info_loc(self, unit),
+                )))
     }
 
     /// Validates native roots without scheduling any of their additional units.
@@ -1979,7 +2102,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             let Some(provenance) = self.matching_message_provenance(&native, &expected) else {
                 continue;
             };
-            if !fingerprint::existing_unit_is_fresh(self, &native)? {
+            if !self.native_unit_is_fresh_for_check(&native)? {
                 continue;
             }
             if closure
@@ -2042,7 +2165,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .extra_args_for(unit)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let mut flags = unit
+        let flags = unit
             .pkg
             .manifest()
             .lint_rustflags()
@@ -2051,32 +2174,14 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .chain(unit.profile.rustflags.iter().map(|flag| flag.as_str()))
             .chain(extra_args.iter().map(String::as_str))
             .chain(rustflags.iter().map(String::as_str));
-        while let Some(flag) = flags.next() {
-            if flag.starts_with("-Z")
-                || flag.starts_with("-o")
-                || matches!(
-                    flag.split('=').next(),
-                    Some("--emit" | "--print" | "--out-dir")
-                )
-            {
-                return true;
-            }
-            let codegen = if matches!(flag, "-C" | "--codegen") {
-                flags.next()
-            } else {
-                flag.strip_prefix("-C")
-                    .or_else(|| flag.strip_prefix("--codegen="))
-            };
-            if codegen.is_some_and(|option| {
-                matches!(
-                    option.split('=').next(),
-                    Some("save-temps" | "save_temps" | "llvm-args" | "llvm_args")
-                )
-            }) {
-                return true;
-            }
-        }
-        false
+        super::may_have_compiler_flag(flags, |flag, value, _| match flag {
+            "Z" | "o" | "emit" | "print" | "out-dir" => true,
+            "C" | "codegen" => matches!(
+                value.split('=').next(),
+                Some("save-temps" | "save_temps" | "llvm-args" | "llvm_args")
+            ),
+            _ => false,
+        })
     }
 
     /// Returns the native compilation supplying this terminal test check.
@@ -2220,6 +2325,42 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// Returns whether this unit actually has an incoming promoted check edge.
     pub(crate) fn is_reused_registry_dependency(&self, unit: &Unit) -> bool {
         self.reused_registry_units.contains(unit)
+    }
+
+    /// Find library check roots that also appear as native dependencies. The root
+    /// supplies diagnostics, but consumers need the native unit's metadata identity.
+    fn pair_library_checks(checks: &[Unit], promoted: &HashSet<Unit>) -> HashSet<Unit> {
+        let mut paired = HashSet::default();
+        if promoted.is_empty() || checks.len() < 2 {
+            return paired;
+        }
+        let roots: HashMap<_, _> = checks
+            .iter()
+            .filter(|unit| {
+                unit.target.is_lib() && matches!(unit.mode, CompileMode::Check { test: false })
+            })
+            .map(|unit| ((unit.pkg.package_id(), unit.kind), unit))
+            .collect();
+        if roots.is_empty() {
+            return paired;
+        }
+        for native in promoted {
+            if let Some(&root) = roots.get(&(native.pkg.package_id(), native.kind))
+                && root.target == native.target
+                && root.profile == native.profile
+                && root.features == native.features
+                && root.rustflags == native.rustflags
+            {
+                paired.insert(root.clone());
+                paired.insert(native.clone());
+            }
+        }
+        paired
+    }
+
+    /// Whether a check root and a promoted library share one check artifact.
+    pub(super) fn shares_library_report(&self, unit: &Unit) -> bool {
+        self.paired_library_units.contains(unit)
     }
 
     /// Returns whether a promoted unit has no consumer requiring object code.

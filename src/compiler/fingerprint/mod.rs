@@ -943,6 +943,34 @@ pub(crate) fn existing_unit_is_fresh(
     ))
 }
 
+/// Checks both source locations for modules in an encoded dep-info record.
+/// Rustc records the path it read for `mod foo;` but not the missing alternative.
+/// If both exist, let the compiler resolve the module for the requested command.
+pub(super) fn module_paths_unambiguous(
+    pkg_root: &Path,
+    build_root: &Path,
+    dep_info: &Path,
+) -> bool {
+    let Some(paths) = dep_info_paths(pkg_root, build_root, dep_info) else {
+        return false;
+    };
+    for path in paths {
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        // Match rustc's existence check even when a candidate is a directory.
+        if path.with_extension("").join("mod.rs").exists()
+            || (path.ends_with("mod.rs")
+                && path
+                    .parent()
+                    .is_some_and(|dir| dir.with_extension("rs").exists()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether rustc could see both `foo.rs` and `foo/mod.rs` for a recorded input.
 fn has_competing_module_path(path: &Path) -> bool {
     // Match rustc's existence check even when a candidate is a directory.
@@ -959,25 +987,55 @@ fn has_competing_module_path(path: &Path) -> bool {
 pub(crate) enum ExistingCheckRoot {
     /// The root and its complete dependency graph are already up to date.
     Fresh,
-    /// Workspace source or an existing dependency changed and must be rebuilt.
+    /// The workspace root or an existing dependency needs recompilation.
     WorkspaceChanged,
 }
 
 /// Validates an existing root without hiding the normal rebuild it still requires.
 ///
-/// Missing artifacts and changed compiler options remain ineligible. A local
-/// source edit is checked before dependencies, so callers must independently
-/// validate registry units before preserving a dirty root's ordinary graph.
+/// A missing workspace metadata output can be rebuilt with the saved graph if
+/// the previous compiler fingerprint matches. Local changes are checked before
+/// dependencies, so callers independently validate registry units for dirty roots.
 pub(crate) fn existing_check_root(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
+    saved_ordinary_graph: bool,
 ) -> CargoResult<Option<ExistingCheckRoot>> {
     let fingerprint_path = build_runner.files().fingerprint_file_path(unit, "");
+    if saved_ordinary_graph {
+        match std::fs::symlink_metadata(&fingerprint_path) {
+            Ok(metadata) if metadata.is_file() => {}
+            // A package clean removes every fingerprint for this root. A sibling
+            // check may belong to an already warm promoted graph.
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && unit.pkg.package_id().source_id().is_path()
+                    && !build_runner.check_fingerprints_might_exist(std::slice::from_ref(unit)) =>
+            {
+                return Ok(Some(ExistingCheckRoot::WorkspaceChanged));
+            }
+            _ => return Ok(None),
+        }
+    }
     let fingerprint = calculate(build_runner, unit)?;
 
     Ok(
         match _compare_old_fingerprint(&fingerprint_path, &fingerprint) {
             Ok(FingerprintComparison::Fresh) => Some(ExistingCheckRoot::Fresh),
+            Ok(FingerprintComparison::Dirty {
+                reason:
+                    DirtyReason::FsStatusOutdated(FsStatus::StaleItem(
+                        StaleItem::FailedToReadMetadata { path },
+                    )),
+            }) if unit.pkg.package_id().source_id().is_path()
+                && path.extension() == Some(OsStr::new("rmeta"))
+                && fingerprint.outputs.contains(&path)
+                && std::fs::symlink_metadata(&path)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                && short_fingerprint_matches(&fingerprint_path, fingerprint.hash_u64()) =>
+            {
+                Some(ExistingCheckRoot::WorkspaceChanged)
+            }
             Ok(FingerprintComparison::Dirty {
                 reason:
                     DirtyReason::FsStatusOutdated(
@@ -2918,6 +2976,14 @@ fn calculate_normal(
     if unit_consumes_public_api_hash(build_runner, unit) {
         // Older generations could reuse metadata across changes to generated Rust libraries.
         ("ohm-reduced-dependency-rebuild", 4_u8).hash(&mut config);
+        // For these checks the package binaries aren't dependencies. Their names
+        // determine which CARGO_BIN_EXE_* placeholders the compiler can read.
+        if unit.mode.is_check() && (unit.target.is_test() || unit.target.is_bench()) {
+            for bin in unit.pkg.manifest().targets().iter().filter(|t| t.is_bin()) {
+                let filename = bin.binary_filename();
+                ("CARGO_BIN_EXE", filename.as_deref().unwrap_or(bin.name())).hash(&mut config);
+            }
+        }
     }
     // The same producer may later be requested with an intermediate reader.
     // Force a new artifact notification when the graph needs the exact key again.
