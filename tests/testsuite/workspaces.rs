@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use crate::prelude::*;
-use cargo_test_support::registry::Package;
+use cargo_test_support::registry::{Package, registry_path};
 use cargo_test_support::str;
 use cargo_test_support::{
     ProjectBuilder, basic_lib_manifest, basic_manifest, git, paths, project, project_in_home,
@@ -3044,6 +3044,287 @@ fn workspace_resolve_cache_command(
     command
 }
 
+/// Keep the signing key under trusted ancestors even if the target tree is group-writable.
+#[cfg(unix)]
+fn private_selection_home() -> tempfile::TempDir {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let home = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    symlink(home.path(), paths::cargo_home()).unwrap();
+    home
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn selected_resolution_tracks_member_specific_feature_requests() {
+    let _home = private_selection_home();
+    let project = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nresolver = '1'\nmembers = ['app', 'dep']",
+        )
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2018"
+
+                [dependencies]
+                dep = { path = "../dep", optional = true }
+
+                [features]
+                default = ["dep"]
+            "#,
+        )
+        .file("app/src/lib.rs", "#[cfg(feature = \"dep\")] pub use dep;")
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file("dep/src/lib.rs", "")
+        .build();
+
+    let check = |member| {
+        workspace_resolve_cache_command(
+            &project,
+            &format!("check --workspace --no-default-features --manifest-path {member}/Cargo.toml"),
+        )
+    };
+    check("app").run();
+    check("app").run();
+    check("app")
+        .with_stderr_contains("[..]reusing locked package selection[..]")
+        .run();
+    // With resolver 1 the flag now disables dep's defaults, so app needs its dep edge.
+    check("dep").run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn selected_resolution_honors_locked_yanked_versions() {
+    let _home = private_selection_home();
+    Package::new("old", "1.0.0").publish();
+    let project = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\nold = '1'\n",
+                basic_manifest("selected", "0.1.0")
+            ),
+        )
+        .file("src/lib.rs", "")
+        .build();
+    project.cargo("generate-lockfile").run();
+    fs::remove_file(registry_path().join("3/o/old")).unwrap();
+    Package::new("old", "1.0.0").yanked(true).publish();
+    project
+        .cargo("update")
+        .with_status(101)
+        .with_stderr_contains("[..]yanked[..]")
+        .run();
+    let check = || workspace_resolve_cache_command(&project, "check --locked -p selected");
+    check().run();
+    check().run();
+    check()
+        .with_stderr_contains("[..]reusing locked package selection[..]")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn selected_resolution_survives_a_slot_collision() {
+    let _home = private_selection_home();
+    Package::new("dependency", "1.0.0").publish();
+    let project = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "selected"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            dependency = "1"
+        "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+    let check = || workspace_resolve_cache_command(&project, "check -p selected");
+    let hit = "[..]reusing locked package selection[..]";
+    check().run();
+    check().run();
+    check().with_stderr_contains(hit).run();
+
+    let entries = || {
+        fs::read_dir(project.root().join("target"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".cargo-locked-selection-v2-")
+            })
+            .collect::<Vec<_>>()
+    };
+    let paths = entries();
+    assert_eq!(paths.len(), 1);
+    let primary = &paths[0];
+    let secret: [u8; 32] =
+        fs::read(cargo_test_support::paths::cargo_home().join(".ohm-locked-selection/key-v2"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let record = fs::read(primary).unwrap();
+    let (key, rest) = postcard::take_from_bytes::<u64>(&record[32..]).unwrap();
+    // Manufacture a valid competing record with identical low six bits.
+    let mut payload = postcard::to_allocvec(&(key ^ 64)).unwrap();
+    payload.extend_from_slice(rest);
+    let mut competing = blake3::keyed_hash(&secret, &payload).as_bytes().to_vec();
+    competing.extend_from_slice(&payload);
+    fs::write(primary, &competing).unwrap();
+
+    check().with_stderr_does_not_contain(hit).run();
+    check().with_stderr_contains(hit).run();
+    assert_eq!(fs::read(primary).unwrap(), competing);
+    let paths = entries();
+    assert_eq!(paths.len(), 2);
+    let alternate = paths.iter().find(|p| *p != primary).unwrap();
+    // Authentication and full-key checks still apply in the alternate slot.
+    for damaged in [&competing[..], &record[..record.len() - 1]] {
+        fs::write(alternate, damaged).unwrap();
+        fs::File::open(alternate)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        check().with_stderr_does_not_contain(hit).run();
+        check().with_stderr_contains(hit).run();
+        assert_eq!(fs::read(primary).unwrap(), competing);
+    }
+    // When the primary is older, replace it instead of displacing the
+    // newer record from a slot that other selections can also use.
+    fs::write(alternate, &competing).unwrap();
+    fs::File::open(primary)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    check().with_stderr_does_not_contain(hit).run();
+    check().with_stderr_contains(hit).run();
+    assert_eq!(fs::read(alternate).unwrap(), competing);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn selected_resolution_validates_features_and_damaged_cache() {
+    let _home = private_selection_home();
+    Package::new("dependency", "1.0.0")
+        .feature("fast", &[])
+        .file("src/lib.rs", "#[cfg(feature = \"fast\")] pub fn fast() {}")
+        .publish();
+    let project = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "selected"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            dependency = "1"
+            [features]
+            fast = ["dependency/fast"]
+        "#,
+        )
+        .file(
+            "src/lib.rs",
+            "#[cfg(feature = \"fast\")] pub use dependency::fast;",
+        )
+        .build();
+
+    let hit = "[..]reusing locked package selection[..]";
+    let check = |cmd| workspace_resolve_cache_command(&project, cmd);
+    check("check -p selected").run();
+    check("check -p selected").run();
+    check("check -p selected").with_stderr_contains(hit).run();
+    check("check -p selected --features fast")
+        .with_stderr_does_not_contain(hit)
+        .run();
+    check("check -p selected --features fast")
+        .with_stderr_contains(hit)
+        .run();
+
+    for entry in fs::read_dir(project.root().join("target"))
+        .unwrap()
+        .flatten()
+    {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".cargo-locked-selection-")
+        {
+            fs::write(entry.path(), b"damaged").unwrap();
+        }
+    }
+    check("check -p selected")
+        .with_stderr_does_not_contain(hit)
+        .run();
+    check("check -p selected").with_stderr_contains(hit).run();
+
+    let secret: [u8; 32] =
+        fs::read(cargo_test_support::paths::cargo_home().join(".ohm-locked-selection/key-v2"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+    // Keep the genuine selection key and serialize an empty package list and index.
+    // A restored target cannot sign its own choices. Even an authenticated record
+    // must contain the requested workspace roots.
+    for authenticated in [false, true] {
+        let mut replaced = 0;
+        for entry in fs::read_dir(project.root().join("target"))
+            .unwrap()
+            .flatten()
+        {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".cargo-locked-selection-v2-")
+            {
+                continue;
+            }
+            let saved = fs::read(entry.path()).unwrap();
+            let Some((tag, body)) = saved.split_at_checked(32) else {
+                continue;
+            };
+            if tag != blake3::keyed_hash(&secret, body).as_bytes() {
+                continue;
+            }
+            let (key, _) = postcard::take_from_bytes::<u64>(body).unwrap();
+            let empty = postcard::to_allocvec(&(
+                key,
+                Vec::<()>::new(),
+                std::collections::BTreeMap::<u8, u8>::new(),
+            ))
+            .unwrap();
+            let digest = if authenticated {
+                blake3::keyed_hash(&secret, &empty)
+            } else {
+                blake3::hash(&empty)
+            };
+            let mut record = digest.as_bytes().to_vec();
+            record.extend_from_slice(&empty);
+            fs::write(entry.path(), record).unwrap();
+            replaced += 1;
+        }
+        assert!(replaced > 0);
+        check("check -p selected")
+            .with_stderr_does_not_contain(hit)
+            .run();
+        check("check -p selected").with_stderr_contains(hit).run();
+    }
+}
+
 #[cargo_test]
 fn workspace_resolve_cache_reuses_unchanged_workspace() {
     let project = workspace_resolve_cache_project();
@@ -3055,6 +3336,161 @@ fn workspace_resolve_cache_reuses_unchanged_workspace() {
     workspace_resolve_cache_command(&project, "check --package selected")
         .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
         .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn workspace_resolve_cache_survives_switching_workspace_wrappers() {
+    let project = workspace_resolve_cache_project();
+    let check = || workspace_resolve_cache_command(&project, "check -p selected");
+    check().run();
+    check().env("RUSTC_WORKSPACE_WRAPPER", "env").run();
+
+    let full_resolve =
+        "[..]resolve_with_registry:resolve_with_previous:register_patch_entries:[..]";
+    check()
+        .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+        .with_stderr_does_not_contain(full_resolve)
+        .run();
+    check()
+        .env("RUSTC_WORKSPACE_WRAPPER", "env")
+        .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+        .with_stderr_does_not_contain(full_resolve)
+        .run();
+}
+
+#[cargo_test]
+fn workspace_resolve_cache_reuses_both_branches() {
+    Package::new("external", "0.1.0").publish();
+    let project = workspace_resolve_cache_project();
+    let root = project.read_file("Cargo.toml");
+    project.change_file(
+        "Cargo.toml",
+        &format!("{root}\n[patch.crates-io]\nexternal = {{ path = \"external\" }}\n"),
+    );
+    project.change_file("selected/Cargo.toml", &basic_manifest("selected", "0.1.0"));
+    let manifest = "other/Cargo.toml";
+    let first = project.read_file(manifest);
+    let second = format!("{first}\n[dependencies]\nexternal = '0.1'\n");
+    let unused_patch = "[..]was not used in the crate graph[..]";
+    let check = || workspace_resolve_cache_command(&project, "check -p selected");
+    check().with_stderr_contains(unused_patch).run();
+    let first_lock = project.read_lockfile();
+    project.change_file(manifest, &second);
+    check()
+        .with_stderr_does_not_contain(WORKSPACE_RESOLVE_CACHE_HIT)
+        .with_stderr_does_not_contain(unused_patch)
+        .run();
+    let second_lock = project.read_lockfile();
+    assert_ne!(first_lock, second_lock);
+
+    project.change_file(manifest, &first);
+    project.change_file("Cargo.lock", &first_lock);
+    check()
+        .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+        .with_stderr_contains(unused_patch)
+        .run();
+    project.change_file(manifest, &second);
+    project.change_file("Cargo.lock", &second_lock);
+    check()
+        .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+        .with_stderr_does_not_contain(unused_patch)
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn workspace_resolve_cache_recovers_after_symlinking_lockfile() {
+    let project = workspace_resolve_cache_project();
+    let check = || workspace_resolve_cache_command(&project, "check -p selected");
+    check().run();
+    check().env("RUSTFLAGS", "--cfg=second").run();
+
+    let lockfile = project.root().join("Cargo.lock");
+    let target = project.root().join("shared.lock");
+    fs::rename(&lockfile, &target).unwrap();
+    std::os::unix::fs::symlink(target, &lockfile).unwrap();
+    check().run();
+    assert!(lockfile.is_symlink());
+    check()
+        .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+        .run();
+}
+
+#[cargo_test]
+fn workspace_resolve_cache_applies_edited_profiles() {
+    let manifest = format!(
+        "{}\n[profile.dev]\ndebug-assertions = true\n",
+        basic_manifest("selected", "0.1.0")
+    );
+    let project = project()
+        .file("Cargo.toml", &manifest)
+        .file(
+            "src/main.rs",
+            "fn main() { println!(\"{}\", cfg!(debug_assertions)); }",
+        )
+        .build();
+
+    workspace_resolve_cache_command(&project, "run --package selected")
+        .with_stdout_data(str![[r#"
+true
+
+"#]])
+        .run();
+    project.change_file("Cargo.toml", &manifest.replace("= true", "= false"));
+    workspace_resolve_cache_command(&project, "run --package selected")
+        .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+        .with_stdout_data(str![[r#"
+false
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn workspace_resolve_cache_applies_edited_workspace_lints() {
+    // A later cache hit can follow a full workspace resolution in the same command.
+    const FULL_RESOLVE: &str =
+        "[..]resolve_with_registry:resolve_with_previous:register_patch_entries:[..]";
+    let manifest = format!(
+        "{}\n[lints]\nworkspace = true\n[workspace.lints.rust]\nunused_variables = 'allow'\n",
+        basic_manifest("selected", "0.1.0")
+    );
+    let project = project()
+        .file("Cargo.toml", &manifest)
+        .file("src/main.rs", "fn main() { let value = 17; }")
+        .build();
+
+    workspace_resolve_cache_command(&project, "check --package selected").run();
+    project.change_file("Cargo.toml", &manifest.replace("'allow'", "'deny'"));
+    workspace_resolve_cache_command(&project, "check --package selected")
+        .with_status(101)
+        .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+        .with_stderr_does_not_contain(FULL_RESOLVE)
+        .with_stderr_contains("[ERROR] unused variable: `value`")
+        .run();
+    project.change_file("Cargo.toml", &manifest);
+    workspace_resolve_cache_command(&project, "check --package selected")
+        .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+        .with_stderr_does_not_contain(FULL_RESOLVE)
+        .run();
+}
+
+#[cargo_test]
+fn workspace_resolve_cache_does_not_publish_a_noncanonical_locked_file() {
+    let project = workspace_resolve_cache_project();
+    workspace_resolve_cache_command(&project, "build -p selected").run();
+    let cache = project.build_dir().join(".cargo-resolve-cache-v1");
+    let fingerprint = fs::read(&cache).unwrap();
+
+    let original = project.read_lockfile();
+    let equivalent = original.replacen("[[package]]", "\n[[package]]", 1);
+    assert_ne!(equivalent, original);
+    project.change_file("Cargo.lock", &equivalent);
+    workspace_resolve_cache_command(&project, "build --locked -p selected").run();
+
+    assert_eq!(project.read_lockfile(), equivalent);
+    assert_eq!(fs::read(cache).unwrap(), fingerprint);
 }
 
 #[cfg(unix)]
@@ -3357,6 +3793,34 @@ fn workspace_resolve_cache_invalidates_unselected_workspace_member() {
 }
 
 #[cargo_test]
+fn workspace_resolve_cache_checks_vendored_optional_dependencies() {
+    Package::new("optional", "1.0.0").publish();
+    let project = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\noptional = {{ version = '1', optional = true }}",
+                basic_manifest("app", "0.1.0")
+            ),
+        )
+        .file("src/lib.rs", "")
+        .build();
+    project.cargo("vendor --respect-source-config").run();
+    project.change_file(
+        ".cargo/config.toml",
+        "[source.crates-io]\nreplace-with = 'vendor'\n[source.vendor]\ndirectory = 'vendor'",
+    );
+
+    let check = || workspace_resolve_cache_command(&project, "check --locked");
+    check().run();
+    fs::remove_dir_all(project.root().join("vendor/optional")).unwrap();
+    check()
+        .with_status(101)
+        .with_stderr_contains("[..]no matching package named `optional` found[..]")
+        .run();
+}
+
+#[cargo_test]
 fn workspace_resolve_cache_invalidates_external_path_dependency() {
     let project = workspace_resolve_cache_project();
 
@@ -3373,6 +3837,89 @@ fn workspace_resolve_cache_invalidates_external_path_dependency() {
             "[..]cannot update the lock file [..] because --locked was passed[..]",
         )
         .with_stderr_does_not_contain(WORKSPACE_RESOLVE_CACHE_HIT)
+        .run();
+}
+
+#[cargo_test]
+fn workspace_resolve_cache_invalidates_inherited_path_dependency_version() {
+    let project = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                dep = { path = "external/dep" }
+            "#,
+        )
+        .file("src/lib.rs", "pub use dep::*;")
+        .file(
+            "external/Cargo.toml",
+            "[workspace]\nmembers = ['dep']\npackage.version = '0.1.0'",
+        )
+        .file(
+            "external/dep/Cargo.toml",
+            "[package]\nname = 'dep'\nversion.workspace = true\nedition = '2024'",
+        )
+        .file("external/dep/src/lib.rs", "")
+        .build();
+
+    workspace_resolve_cache_command(&project, "check").run();
+    workspace_resolve_cache_command(&project, "check --locked")
+        .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+        .run();
+
+    project.change_file(
+        "external/Cargo.toml",
+        "[workspace]\nmembers = ['dep']\npackage.version = '0.2.0'",
+    );
+
+    workspace_resolve_cache_command(&project, "check --locked")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]cannot update the lock file [..] because --locked was passed[..]",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn workspace_resolve_cache_invalidates_unused_path_patch() {
+    Package::new("dep", "1.0.0").publish();
+    let project = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                dep = "1"
+
+                [patch.crates-io]
+                dep = { path = "dep" }
+            "#,
+        )
+        .file("src/lib.rs", "pub use dep;")
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file("dep/src/lib.rs", "")
+        .build();
+
+    workspace_resolve_cache_command(&project, "check").run();
+    workspace_resolve_cache_command(&project, "check --locked")
+        .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+        .run();
+
+    project.change_file("dep/Cargo.toml", &basic_manifest("dep", "1.0.0"));
+    workspace_resolve_cache_command(&project, "check --locked")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]cannot update the lock file [..] because --locked was passed[..]",
+        )
         .run();
 }
 
