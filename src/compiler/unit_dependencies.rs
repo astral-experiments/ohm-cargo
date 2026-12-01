@@ -1007,14 +1007,17 @@ fn new_unit_dep_with_profile(
     };
     let features = state.activated_features(pkg.package_id(), features_for);
     let mut profile = profile;
-    if state.gctx.cli_unstable().ohm_optimize_macro_deps == Some(true)
-        && mode == CompileMode::Build
+    if mode == CompileMode::Build
         && target.is_lib()
-        && !target.proc_macro()
+        && (!target.proc_macro() || state.ws.is_member(pkg))
     {
-        state
-            .profiles
-            .optimize_token_library(&mut profile, pkg.package_id(), unit_for, &features);
+        state.profiles.optimize_macro_dependency(
+            &mut profile,
+            pkg.package_id(),
+            unit_for,
+            &features,
+            target.proc_macro(),
+        );
     }
     let unit = state.interner.intern(
         pkg,

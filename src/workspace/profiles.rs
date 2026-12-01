@@ -30,6 +30,7 @@ use crate::util::data_structures::{HashMap, HashSet};
 use crate::util::interning::InternedString;
 use crate::util::{CargoResult, GlobalContext, VersionReqMatchMode, closest_msg};
 use crate::workspace::dependency::{Artifact, DepKind};
+use crate::workspace::features::OhmMacroOptimization;
 use crate::workspace::parser::validate_profile;
 use crate::workspace::{
     Dependency, PackageId, PackageIdSpec, PackageIdSpecQuery, SourceId, Target, Workspace,
@@ -71,6 +72,7 @@ pub struct Profiles {
     rustc_host: InternedString,
     /// Whether the compiler host and requested profile allow grouping host helpers.
     ohm_host_helpers: bool,
+    macro_optimization: OhmMacroOptimization,
     /// Registry dependencies declared by procedural macros in this workspace.
     workspace_macro_deps: HashMap<(SourceId, InternedString), Vec<Dependency>>,
     /// Workspace and registry libraries used exclusively by related build scripts.
@@ -101,6 +103,7 @@ impl Profiles {
             requested_profile,
             rustc_host,
             ohm_host_helpers: false,
+            macro_optimization: OhmMacroOptimization::Off,
             workspace_macro_deps: HashMap::default(),
             build_helpers: HashSet::default(),
         };
@@ -162,8 +165,11 @@ impl Profiles {
                 }
             }
         }
+        if optimize_helpers {
+            profile_makers.macro_optimization = gctx.cli_unstable().ohm_optimize_macro_deps;
+        }
         if profile_makers.ohm_host_helpers
-            || (optimize_helpers && gctx.cli_unstable().ohm_optimize_macro_deps == Some(true))
+            || profile_makers.macro_optimization != OhmMacroOptimization::Off
         {
             for member in ws.members().filter(|p| p.proc_macro()) {
                 for dep in member.dependencies() {
@@ -335,32 +341,43 @@ impl Profiles {
         Ok(maker)
     }
 
-    /// Optimize token processing in registry libraries used by workspace macros.
-    /// Use the same profile throughout each macro's dependency tree.
-    pub(crate) fn optimize_token_library(
+    /// Apply the requested optimization to host macros and their token libraries.
+    pub(crate) fn optimize_macro_dependency(
         &self,
         profile: &mut Profile,
         pkg: PackageId,
         unit_for: UnitFor,
         features: &[InternedString],
+        workspace_macro: bool,
     ) {
-        if !self.in_macro_helper_tree(unit_for)
+        if self.macro_optimization == OhmMacroOptimization::Off {
+            return;
+        }
+        let full = self.macro_optimization == OhmMacroOptimization::Full;
+        if workspace_macro {
+            if !full {
+                return;
+            }
+        } else if !self.in_macro_helper_tree(unit_for)
             || !features.iter().any(|f| f.as_str() == "proc-macro")
+            || !self
+                .workspace_macro_deps
+                .get(&(pkg.source_id(), pkg.name()))
+                .is_some_and(|deps| {
+                    deps.iter()
+                        .any(|dep| dep.matches_id(pkg, VersionReqMatchMode::Prerelease))
+                })
         {
             return;
         }
-        let Some(deps) = self
-            .workspace_macro_deps
-            .get(&(pkg.source_id(), pkg.name()))
-        else {
-            return;
-        };
         let maker = self.get_profile_maker(&self.requested_profile).unwrap();
-        if !maker.has_package_override(pkg)
-            && deps
-                .iter()
-                .any(|dep| dep.matches_id(pkg, VersionReqMatchMode::Prerelease))
-        {
+        if maker.has_package_override(pkg) {
+            return;
+        }
+        if full {
+            profile.opt_level = "3".into();
+            profile.codegen_units = Some(1);
+        } else {
             profile.opt_level = "1".into();
             // Avoid implicit local ThinLTO across the default set of codegen
             // units. Keep the existing budget for grouped helpers.

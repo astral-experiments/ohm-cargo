@@ -396,6 +396,11 @@ tree at `opt-level = 1`. A workspace procedural macro must declare a
 compatible direct dependency, and the library's `proc-macro` feature must
 be active.
 
+Use `-Zohm-optimize-macro-deps=full` to build these libraries and workspace
+procedural macros used as dependencies at level 3 with one codegen unit.
+This costs more when building the macros and can pay off over repeated edits
+to code that invokes them. The macros still execute on each compilation.
+
 This option applies to dev profiles with the default optimization level
 or explicit level 1. Package and build overrides take precedence. The
 first build can take longer and need a second copy of a library also used

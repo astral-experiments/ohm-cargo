@@ -1001,11 +1001,72 @@ fn ohm_optimize_workspace_macro_token_dependencies() {
                 "{parent} -> {dep}: {graph}"
             );
         }
+        graph
     };
+    let check_full =
+        |defaults, profile, settings, token_level, target_level, workspace_level: &str| {
+            let graph = check(
+                "-Zohm-optimize-macro-deps=full",
+                defaults,
+                profile,
+                settings,
+                token_level,
+                target_level,
+            );
+            let macros = graph["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|u| u["target"]["name"] == "macros")
+                .unwrap();
+            assert_eq!(macros["profile"]["opt_level"], workspace_level);
+            if workspace_level == "3" {
+                assert_eq!(macros["profile"]["codegen_units"], 1);
+                assert_eq!(macros["profile"]["debug_assertions"], true);
+                assert_eq!(macros["profile"]["overflow_checks"], true);
+            }
+        };
     check("", "yes", "dev", "", "0", "0");
     check("-Zohm-optimize-macro-deps=no", "yes", "dev", "", "0", "0");
     check("env", "yes", "dev", "", "1", "0");
     check("-Zohm-optimize-macro-deps", "yes", "dev", "", "1", "0");
+    check_full("yes", "dev", "", "3", "0", "3");
+    check_full("yes", "dev", "[profile.dev]\nopt-level = 1", "3", "1", "3");
+    check_full(
+        "yes",
+        "dev",
+        "[profile.dev.package.macros]\nopt-level = 2",
+        "3",
+        "0",
+        "2",
+    );
+    check_full(
+        "yes",
+        "dev",
+        "[profile.dev.package.'tokens:1.0.0']\ndebug = 1",
+        "0",
+        "0",
+        "3",
+    );
+    check_full("no", "dev", "", "0", "0", "0");
+    check_full("yes", "release", "", "0", "3", "0");
+    check_full("yes", "dev", "[profile.dev]\nopt-level = 0", "0", "0", "0");
+    check_full(
+        "yes",
+        "dev",
+        "[profile.dev.package.'*']\ndebug = 1",
+        "0",
+        "0",
+        "0",
+    );
+    check_full(
+        "yes",
+        "dev",
+        "[profile.dev.build-override]\ndebug = 1",
+        "0",
+        "0",
+        "0",
+    );
     check(
         "-Zohm-optimize-macro-deps",
         "yes",
