@@ -29,6 +29,7 @@ use crate::compiler::build_runner::{
     OHM_RUSTC_LOG_ENVIRONMENT, resolve_effective_compiler_executable,
 };
 use crate::compiler::unit_graph::{UnitDep, UnitGraph};
+use crate::compiler::verified_macro_expansion::libcst;
 use crate::compiler::{CompileKind, CompileMode, CrateType, RustcTargetData, Unit, UnitInterner};
 use crate::ops::resolve_all_features;
 use crate::resolver::features::{FeaturesFor, ResolvedFeatures};
@@ -1261,10 +1262,11 @@ impl<'a, 'gctx> State<'a, 'gctx> {
             || self.rejected_built_registry_packages.contains(&package_id)
             || target.for_host()
             || !target.is_lib()
-            || !target
+            || (!target
                 .rustc_crate_types()
                 .iter()
                 .all(|crate_type| matches!(crate_type, CrateType::Lib | CrateType::Rlib))
+                && !libcst::target(self.get(package_id), target))
             || self.gctx.cli_unstable().bindeps
             || self.target_data.rustc.wrapper.is_some()
             || !*self.trusted_registry_reuse_compiler.get_or_init(|| {
@@ -1290,6 +1292,9 @@ impl<'a, 'gctx> State<'a, 'gctx> {
             return false;
         };
 
+        if target.is_cdylib() && !libcst::consumer(&dependency.unit) {
+            return false;
+        }
         self.registry_closure_is_immutable(
             &dependency.unit,
             unit_for,
@@ -1442,7 +1447,7 @@ impl<'a, 'gctx> State<'a, 'gctx> {
         let trusted_runtime = if !registry_source {
             true
         } else if unit.pkg.proc_macro() {
-            self.proc_macro_is_audited(unit)
+            self.proc_macro_is_audited(unit) || self.proc_macro_requires_expansion_validation(unit)
         } else if macro_runtime != MacroRuntime::None {
             self.proc_macro_runtime_dependency_is_audited(unit, effective_source_id)
         } else {
@@ -1484,6 +1489,30 @@ impl<'a, 'gctx> State<'a, 'gctx> {
             true,
             self.gctx.cli_unstable().ohm_proc_macro_trust,
         )
+    }
+
+    /// Admit this macro provisionally until the consuming compiler expansions are verified.
+    fn proc_macro_requires_expansion_validation(&self, unit: &Unit) -> bool {
+        if !cfg!(unix)
+            || !self.gctx.cli_unstable().ohm_reuse_built_deps()
+            || !matches!(self.intent, UserIntent::Check { test: false })
+            || !super::verified_macro_expansion::is_displaydoc(unit)
+        {
+            return false;
+        }
+        let package = unit.pkg.package_id();
+        self.package_set
+            .sources()
+            .get(package.source_id())
+            .is_some_and(|source| {
+                is_canonical_crates_io_source(package.source_id(), source.replaced_source_id())
+                    && self
+                        .resolve()
+                        .checksums()
+                        .get(&package)
+                        .and_then(Option::as_deref)
+                        == unit.pkg.summary().checksum()
+            })
     }
 
     /// Authenticate every ordinary library linked into an audited macro.
@@ -1557,6 +1586,30 @@ impl<'a, 'gctx> State<'a, 'gctx> {
                 return false;
             };
 
+            // This exact client is additionally checked against the compiler's saved
+            // macro dependencies before reuse. Other paste consumers remain ineligible.
+            if libcst::consumer(unit)
+                && libcst::paste_dependency(&dependency.unit)
+                && [unit, &dependency.unit].iter().all(|unit| {
+                    let id = unit.pkg.package_id();
+                    self.package_set
+                        .sources()
+                        .get(id.source_id())
+                        .is_some_and(|source| {
+                            is_canonical_crates_io_source(
+                                id.source_id(),
+                                source.replaced_source_id(),
+                            ) && self
+                                .resolve()
+                                .checksums()
+                                .get(&id)
+                                .and_then(Option::as_deref)
+                                == unit.pkg.summary().checksum()
+                        })
+                })
+            {
+                continue;
+            }
             if !self.registry_closure_is_immutable(
                 &dependency.unit,
                 dependency_unit_for,
@@ -1766,6 +1819,9 @@ fn audited_proc_macro_checksum(name: &str, version: &semver::Version, checksum: 
         ("bytecheck_derive", 0, 8, 2) => {
             "89385e82b5d1821d2219e0b095efa2cc1f246cbf99080f3be46a1a85c0d392d9"
         }
+        ("bytecheck_derive", 0, 8, 3) => {
+            "46d07918caa9eeaaf06b7873925c53a61daac173539b4f7715090745e44e4e69"
+        }
         ("bytemuck_derive", 1, 10, 2) => {
             "f9abbd1bc6865053c427f7198e6af43bfdedc55ab791faed4fbd361d789575ff"
         }
@@ -1778,6 +1834,12 @@ fn audited_proc_macro_checksum(name: &str, version: &semver::Version, checksum: 
         ("munge_macro", 0, 4, 7) => {
             "4568f25ccbd45ab5d5603dc34318c1ec56b117531781260002151b8530a9f931"
         }
+        ("libcst_derive", 1, 9, 0) => {
+            "57a1ac6fb3fbdc3408a2f138e54d11c3dd338f12c2efc3db47477cc2227d89c2"
+        }
+        ("peg-macros", 0, 8, 5) => {
+            "6298ab04c202fa5b5d52ba03269fb7b74550b150323038878fe6c372d8280f71"
+        }
         ("pin-project-internal", 1, 1, 10) => {
             "6e918e4ff8c4549eb882f14b3a4bc8c8bc93de829416eacf579f1207a8fbf861"
         }
@@ -1787,8 +1849,14 @@ fn audited_proc_macro_checksum(name: &str, version: &semver::Version, checksum: 
         ("ptr_meta_derive", 0, 3, 1) => {
             "7347867d0a7e1208d93b46767be83e2b8f978c3dad35f775ac8d8847551d6fe1"
         }
+        ("rkyv_derive", 0, 8, 15) => {
+            "8100bb34c0a1d0f907143db3149e6b4eea3c33b9ee8b189720168e818303986f"
+        }
         ("rkyv_derive", 0, 8, 17) => {
             "c0ed1a78a1b19d184b0daa629dd9a024573173ec7d485b287cb369fb3607cc1c"
+        }
+        ("rkyv_derive", 0, 8, 18) => {
+            "1c25ef604ac7dd839d44d64648952ea23c97866f124ff671b0ed2cf3ad9bb06e"
         }
         ("serde_derive", 1, 0, 219) => {
             "5b0276cf7f2c73365f7157c8123c21cd9a50fbbd844757af28ca1f5925fc2a00"
@@ -1808,6 +1876,9 @@ fn audited_proc_macro_checksum(name: &str, version: &semver::Version, checksum: 
         ("thiserror-impl", 2, 0, 19) => {
             "43cbfe0cf76104d42a574802844187e84a305e531ed54455f11fbde0f10541cd"
         }
+        ("thiserror-impl", 2, 0, 20) => {
+            "bc04cd3e1236dd4a98afca4569f2deb3f120e5422a4023be2cb683f8486292af"
+        }
         ("tokio-macros", 2, 7, 0) => {
             "385a6cb71ab9ab790c5fe8d67f1645e6c450a7ce006a33de03daa956cf70a496"
         }
@@ -1826,6 +1897,12 @@ fn audited_proc_macro_checksum(name: &str, version: &semver::Version, checksum: 
         ("zerocopy-derive", 0, 8, 42) => {
             "7e6cc098ea4d3bd6246687de65af3f920c430e236bee1e3bf2e441463f08a02f"
         }
+        ("zerocopy-derive", 0, 8, 57) => {
+            "146c01f5ab44258da43cf276c74a2763db2ff3969c9c652c3f2de07041d0b2bc"
+        }
+        ("zerocopy-derive", 0, 8, 63) => {
+            "863ad3ac83293fb4d740aedbfdc9240dd8d1a50c1099acd76ce80ce7c7230c7f"
+        }
         ("zerofrom-derive", 0, 1, 6) => {
             "d71e5d6e06ab090c67b5e44993ec16b72dcbaabc526db883a360057678b48502"
         }
@@ -1837,6 +1914,9 @@ fn audited_proc_macro_checksum(name: &str, version: &semver::Version, checksum: 
         }
         ("zerovec-derive", 0, 11, 3) => {
             "625dc425cab0dca6dc3c3319506e6593dcb08a9f387ea3b284dbd52a92c40555"
+        }
+        ("zerovec-derive", 0, 11, 6) => {
+            "34df6fc39dbd26ddc9c10e6a2984476e13acce22e64e4487636ef494369225da"
         }
         _ => return false,
     };
@@ -1857,6 +1937,9 @@ fn audited_proc_macro_runtime_dependency_checksum(
     let expected = match (name, version.major, version.minor, version.patch) {
         ("proc-macro2", 1, 0, 93) => {
             "60946a68e5f9d28b0dc1c21bb8a97ee7d018a8b322fa57838ba31cc878e22d99"
+        }
+        ("peg-runtime", 0, 8, 5) => {
+            "132dca9b868d927b35b5dd728167b2dee150eb1ad686008fc71ccb298b776fca"
         }
         ("proc-macro2", 1, 0, 95) => {
             "02b3e5e68a3a1a02aad3ec490a98007cbc13c37cbe84a3cd7b8e406d76e7f778"
@@ -1883,6 +1966,8 @@ fn audited_proc_macro_runtime_dependency_checksum(
         ("syn", 2, 0, 118) => "1b9ae57f904213ebb649ce6895b8a66c66f0203b9319718f69a5612a065b1422",
         ("syn", 2, 0, 119) => "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297",
         ("syn", 3, 0, 3) => "53e9bae58849f64dfa4f5d5ae372c8341f7305f82a3868709269343628b659a3",
+        ("syn", 3, 0, 6) => "8593e8e72159ed2257d083c7a454a85cbf854f37a0966d8d483aff8c8a3ebcee",
+        ("syn", 3, 0, 8) => "01016da373cd8f7ef12624f796309f5c31ba8d646dd08856c02cd741d823c622",
         ("synstructure", 0, 13, 2) => {
             "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
         }
@@ -1924,6 +2009,11 @@ mod audited_proc_macro_tests {
             &audited,
             checksum
         ));
+        assert!(audited_proc_macro_checksum(
+            "thiserror-impl",
+            &semver::Version::new(2, 0, 20),
+            "bc04cd3e1236dd4a98afca4569f2deb3f120e5422a4023be2cb683f8486292af",
+        ));
         assert!(!audited_proc_macro_checksum(
             "thiserror-impl",
             &audited,
@@ -1949,6 +2039,11 @@ mod audited_proc_macro_tests {
     #[test]
     fn macros_with_untracked_runtime_inputs_remain_untrusted() {
         for (name, version, checksum) in [
+            (
+                "paste",
+                semver::Version::new(1, 0, 15),
+                "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a",
+            ),
             (
                 "clap_derive",
                 semver::Version::new(4, 5, 55),
@@ -2007,6 +2102,11 @@ mod audited_proc_macro_tests {
                 "89385e82b5d1821d2219e0b095efa2cc1f246cbf99080f3be46a1a85c0d392d9",
             ),
             (
+                "bytecheck_derive",
+                semver::Version::new(0, 8, 3),
+                "46d07918caa9eeaaf06b7873925c53a61daac173539b4f7715090745e44e4e69",
+            ),
+            (
                 "munge_macro",
                 semver::Version::new(0, 4, 7),
                 "4568f25ccbd45ab5d5603dc34318c1ec56b117531781260002151b8530a9f931",
@@ -2018,8 +2118,28 @@ mod audited_proc_macro_tests {
             ),
             (
                 "rkyv_derive",
+                semver::Version::new(0, 8, 15),
+                "8100bb34c0a1d0f907143db3149e6b4eea3c33b9ee8b189720168e818303986f",
+            ),
+            (
+                "rkyv_derive",
                 semver::Version::new(0, 8, 17),
                 "c0ed1a78a1b19d184b0daa629dd9a024573173ec7d485b287cb369fb3607cc1c",
+            ),
+            (
+                "rkyv_derive",
+                semver::Version::new(0, 8, 18),
+                "1c25ef604ac7dd839d44d64648952ea23c97866f124ff671b0ed2cf3ad9bb06e",
+            ),
+            (
+                "zerocopy-derive",
+                semver::Version::new(0, 8, 57),
+                "146c01f5ab44258da43cf276c74a2763db2ff3969c9c652c3f2de07041d0b2bc",
+            ),
+            (
+                "zerocopy-derive",
+                semver::Version::new(0, 8, 63),
+                "863ad3ac83293fb4d740aedbfdc9240dd8d1a50c1099acd76ce80ce7c7230c7f",
             ),
         ] {
             assert!(audited_proc_macro_package_identity(
@@ -2453,6 +2573,16 @@ mod audited_proc_macro_tests {
                 "syn",
                 semver::Version::new(2, 0, 119),
                 "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297",
+            ),
+            (
+                "syn",
+                semver::Version::new(3, 0, 6),
+                "8593e8e72159ed2257d083c7a454a85cbf854f37a0966d8d483aff8c8a3ebcee",
+            ),
+            (
+                "syn",
+                semver::Version::new(3, 0, 8),
+                "01016da373cd8f7ef12624f796309f5c31ba8d646dd08856c02cd741d823c622",
             ),
             (
                 "synstructure",
