@@ -16,9 +16,11 @@ use std::path::PathBuf;
 
 use crate::prelude::*;
 use crate::utils::tools;
+use cargo::util::short_hash;
 use cargo_test_support::registry::{Package, RegistryBuilder};
 use cargo_test_support::{
-    paths, prelude::*, project, project_in, rustc_host, str, target_spec_json,
+    is_coarse_mtime, paths, prelude::*, project, project_in, rustc_host, sleep_ms, str,
+    target_spec_json,
 };
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX, EXE_SUFFIX};
 
@@ -1687,6 +1689,432 @@ fn shared_registry_cache_automatically_shares_explicit_build_directories() {
 }
 
 #[cargo_test]
+fn shared_registry_cache_preserves_cross_workspace_reuse_and_private_early_cutoff() {
+    if !selected_compiler_supports_ohm_defaults() {
+        return;
+    }
+
+    Package::new("cutoff-shared-registry", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 10 }")
+        .publish();
+
+    let create_project = |worktree: &str| {
+        project_in(worktree)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "cutoff-shared-app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                cutoff-shared-registry = "1.0.0"
+                cutoff-middle = { path = "middle" }
+                "#,
+            )
+            .file(
+                "src/lib.rs",
+                "pub fn value() -> u32 { cutoff_shared_registry::value() + cutoff_middle::value() }",
+            )
+            .file(
+                "middle/Cargo.toml",
+                r#"
+                [package]
+                name = "cutoff-middle"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                cutoff-private = { path = "../private" }
+                "#,
+            )
+            .file(
+                "middle/src/lib.rs",
+                "pub fn value() -> u32 { cutoff_private::value() }",
+            )
+            .file(
+                "private/Cargo.toml",
+                r#"
+                [package]
+                name = "cutoff-private"
+                version = "0.1.0"
+                edition = "2021"
+                "#,
+            )
+            .file("private/src/lib.rs", "pub fn value() -> u32 { 1 }")
+            .build()
+    };
+
+    let left = create_project("shared-cutoff-left");
+    let right = create_project("shared-cutoff-right");
+    let shared = paths::root().join("cross-workspace-early-cutoff-build-directory");
+
+    left.cargo("-Zohm-shared-registry-cache -Zohm-defaults check")
+        .masquerade_as_nightly_cargo(&["ohm-defaults", "ohm-shared-registry-cache"])
+        .env("__CARGO_OHM_DEFAULTS", "yes")
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .with_stderr_contains("[CHECKING] cutoff-shared-registry v1.0.0")
+        .run();
+
+    let workspace_root = shared.join("debug/build/workspaces");
+    let left_namespaces = std::fs::read_dir(&workspace_root)
+        .expect("left workspace namespace should exist")
+        .map(|entry| {
+            entry
+                .expect("workspace namespace should be readable")
+                .file_name()
+        })
+        .collect::<Vec<_>>();
+    let left_workspace_lock_path = workspace_root
+        .join(
+            left_namespaces
+                .first()
+                .expect("left workspace namespace should have been created"),
+        )
+        .join(".cargo-workspace-lock");
+    let left_workspace_lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&left_workspace_lock_path)
+        .expect("left workspace lock should be readable and writable");
+    left_workspace_lock
+        .lock()
+        .expect("left workspace lock should be acquired exclusively");
+    let competing_left_workspace_lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&left_workspace_lock_path)
+        .expect("competing workspace lock should open independently");
+    assert!(matches!(
+        competing_left_workspace_lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+
+    right
+        .cargo("-Zohm-shared-registry-cache -Zohm-defaults check")
+        .masquerade_as_nightly_cargo(&["ohm-defaults", "ohm-shared-registry-cache"])
+        .env("__CARGO_OHM_DEFAULTS", "yes")
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .with_stderr_does_not_contain("[CHECKING] cutoff-shared-registry v1.0.0")
+        .run();
+    drop(left_workspace_lock);
+
+    let right_namespace = std::fs::read_dir(&workspace_root)
+        .expect("right workspace namespace should exist")
+        .filter_map(Result::ok)
+        .find(|entry| !left_namespaces.contains(&entry.file_name()))
+        .expect("the second workspace should have its own namespace")
+        .path();
+    assert!(right_namespace.join(".cargo-workspace-lock").is_file());
+
+    let metadata = walkdir::WalkDir::new(&right_namespace)
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|entry| entry.into_path())
+        .find(|path| {
+            path.extension().and_then(|extension| extension.to_str()) == Some("rmeta")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("libcutoff_private-"))
+        })
+        .expect("workspace-private dependency metadata should exist");
+    let initial_modified = filetime::FileTime::from_last_modification_time(
+        &std::fs::metadata(&metadata).expect("dependency metadata should be readable"),
+    );
+
+    if is_coarse_mtime() {
+        sleep_ms(1000);
+    }
+    right.change_file("private/src/lib.rs", "pub fn value() -> u32 { 2 }");
+    right
+        .cargo("-Zohm-shared-registry-cache -Zohm-defaults check -v")
+        .masquerade_as_nightly_cargo(&["ohm-defaults", "ohm-shared-registry-cache"])
+        .env("__CARGO_OHM_DEFAULTS", "yes")
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .with_stderr_line_without(
+            &["[RUNNING] `rustc", "--crate-name cutoff_private"],
+            &[
+                "--crate-name cutoff_middle",
+                "--crate-name cutoff_shared_app",
+                "--crate-name cutoff_shared_registry",
+            ],
+        )
+        .with_stderr_contains("[FRESH] cutoff-shared-registry v1.0.0")
+        .with_stderr_does_not_contain("[RUNNING] `rustc [..]--crate-name cutoff_middle[..]")
+        .with_stderr_does_not_contain("[RUNNING] `rustc [..]--crate-name cutoff_shared_app[..]")
+        .with_stderr_does_not_contain(
+            "[RUNNING] `rustc [..]--crate-name cutoff_shared_registry[..]",
+        )
+        .run();
+
+    let rebuilt_modified = filetime::FileTime::from_last_modification_time(
+        &std::fs::metadata(metadata).expect("rebuilt dependency metadata should be readable"),
+    );
+    assert_eq!(rebuilt_modified, initial_modified);
+}
+
+#[cargo_test]
+fn shared_registry_cache_allows_nested_builds_with_distinct_target_directories() {
+    let project = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["outer", "helper"]
+            resolver = "2"
+            "#,
+        )
+        .file(
+            "outer/Cargo.toml",
+            r#"
+            [package]
+            name = "nested-outer"
+            version = "0.1.0"
+            edition = "2021"
+            "#,
+        )
+        .file("outer/src/lib.rs", "pub fn value() -> u32 { 1 }")
+        .file(
+            "outer/build.rs",
+            r#"
+            use std::env;
+            use std::process::Command;
+            use std::thread;
+            use std::time::{Duration, Instant};
+
+            fn main() {
+                let shared = env::var_os("CARGO_BUILD_BUILD_DIR")
+                    .expect("nested Cargo must inherit the shared build directory");
+                assert_eq!(
+                    Some(shared),
+                    env::var_os("OHM_EXPECTED_SHARED_BUILD_DIRECTORY")
+                );
+
+                let target = env::var_os("OHM_NESTED_TARGET_DIRECTORY")
+                    .expect("nested Cargo needs an independent target directory");
+                let mut child = Command::new(env::var_os("CARGO").expect("Cargo executable"))
+                    .args(["-Zohm-shared-registry-cache", "check", "-p", "nested-helper"])
+                    .env("CARGO_TARGET_DIR", target)
+                    .spawn()
+                    .expect("nested Cargo should start");
+                let deadline = Instant::now() + Duration::from_secs(30);
+
+                loop {
+                    match child.try_wait().expect("nested Cargo status should be available") {
+                        Some(status) => {
+                            assert!(status.success(), "nested Cargo failed: {status}");
+                            break;
+                        }
+                        None if Instant::now() >= deadline => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            panic!("nested Cargo deadlocked on its parent's workspace lock");
+                        }
+                        None => thread::sleep(Duration::from_millis(25)),
+                    }
+                }
+            }
+            "#,
+        )
+        .file(
+            "helper/Cargo.toml",
+            r#"
+            [package]
+            name = "nested-helper"
+            version = "0.1.0"
+            edition = "2021"
+            "#,
+        )
+        .file("helper/src/lib.rs", "pub fn value() -> u32 { 2 }")
+        .build();
+    let shared = paths::root().join("nested-workspace-shared-build-directory");
+    let parent_target = project.root().join("parent-target");
+    let nested_target = project.root().join("nested-target");
+
+    project
+        .cargo("-Zohm-shared-registry-cache check -p nested-outer")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env("CARGO_TARGET_DIR", &parent_target)
+        .env("OHM_EXPECTED_SHARED_BUILD_DIRECTORY", &shared)
+        .env("OHM_NESTED_TARGET_DIRECTORY", &nested_target)
+        .run();
+
+    assert!(parent_target.is_dir());
+    assert!(nested_target.is_dir());
+    let namespaces = std::fs::read_dir(shared.join("debug/build/workspaces"))
+        .expect("nested workspaces should have private namespaces")
+        .map(|entry| entry.expect("workspace namespace should be readable"))
+        .collect::<Vec<_>>();
+    assert_eq!(namespaces.len(), 2);
+    for namespace in namespaces {
+        assert!(namespace.path().join(".cargo-workspace-lock").is_file());
+    }
+}
+
+#[cargo_test]
+fn shared_registry_cache_isolates_target_directories_and_cleans_only_their_private_artifacts() {
+    Package::new("target-isolation-registry", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 7 }")
+        .publish();
+
+    let project = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "target-isolation-app"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            target-isolation-registry = "1.0.0"
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { target_isolation_registry::value() }",
+        )
+        .build();
+    let shared = paths::root().join("target-isolation-shared-build-directory");
+    let left_target = project.root().join("left-target");
+    let right_target = project.root().join("right-target");
+
+    project
+        .shared_registry_cargo("-Zohm-shared-registry-cache check")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env("CARGO_TARGET_DIR", &left_target)
+        .with_stderr_contains("[CHECKING] target-isolation-registry v1.0.0")
+        .run();
+
+    let workspace_root = shared.join("debug/build/workspaces");
+    let left_namespace = std::fs::read_dir(&workspace_root)
+        .expect("left target namespace should exist")
+        .next()
+        .expect("left target should have a private namespace")
+        .expect("left target namespace should be readable")
+        .path();
+    let legacy_namespace = short_hash(
+        &project
+            .root()
+            .canonicalize()
+            .expect("workspace root should have a canonical path"),
+    );
+    assert_ne!(
+        left_namespace.file_name().and_then(|name| name.to_str()),
+        Some(legacy_namespace.as_str()),
+        "older Cargo processes do not participate in the new workspace-lock protocol",
+    );
+
+    project
+        .shared_registry_cargo("-Zohm-shared-registry-cache check -v")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env("CARGO_TARGET_DIR", &right_target)
+        .with_stderr_contains("[FRESH] target-isolation-registry v1.0.0")
+        .with_stderr_does_not_contain("[CHECKING] target-isolation-registry v1.0.0")
+        .with_stderr_contains("[CHECKING] target-isolation-app v0.1.0 ([..])")
+        .run();
+
+    let right_namespace = std::fs::read_dir(&workspace_root)
+        .expect("both target namespaces should exist")
+        .filter_map(Result::ok)
+        .find(|entry| entry.path() != left_namespace)
+        .expect("the right target should have an independent namespace")
+        .path();
+    let private_metadata_exists = |namespace: &PathBuf| {
+        walkdir::WalkDir::new(namespace)
+            .into_iter()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with("libtarget_isolation_app-") && name.ends_with(".rmeta")
+                })
+            })
+    };
+    assert!(left_namespace.join(".cargo-workspace-lock").is_file());
+    assert!(right_namespace.join(".cargo-workspace-lock").is_file());
+    assert!(private_metadata_exists(&left_namespace));
+    assert!(private_metadata_exists(&right_namespace));
+    let registry = shared.join("debug/build/registries");
+    assert!(registry.is_dir());
+    assert_eq!(
+        std::fs::read_dir(&registry)
+            .expect("shared registry compiler contexts should be readable")
+            .count(),
+        1,
+    );
+
+    std::fs::remove_dir_all(&left_target)
+        .expect("simulate a target directory removed before Cargo cleans its private artifacts");
+    project
+        .shared_registry_cargo("clean")
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env("CARGO_TARGET_DIR", &left_target)
+        .run();
+
+    assert!(!left_namespace.exists());
+    assert!(right_target.is_dir());
+    assert!(private_metadata_exists(&right_namespace));
+    assert!(registry.is_dir());
+
+    project
+        .shared_registry_cargo("-Zohm-shared-registry-cache check -v")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env("CARGO_TARGET_DIR", &right_target)
+        .with_stderr_contains("[FRESH] target-isolation-registry v1.0.0")
+        .with_stderr_does_not_contain("[CHECKING] target-isolation-app v0.1.0 ([..])")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn shared_registry_cache_canonicalizes_symlinked_target_directories() {
+    let project = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "symlinked-target-app"
+            version = "0.1.0"
+            edition = "2021"
+            "#,
+        )
+        .file("src/lib.rs", "pub fn value() -> u32 { 1 }")
+        .build();
+    let shared = paths::root().join("symlinked-target-shared-build-directory");
+    let target = project.root().join("physical-target");
+    let alias = project.root().join("target-alias");
+
+    project
+        .cargo("-Zohm-shared-registry-cache check")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env("CARGO_TARGET_DIR", &target)
+        .run();
+    std::os::unix::fs::symlink(&target, &alias)
+        .expect("target-directory alias should point to the original target");
+    project
+        .cargo("-Zohm-shared-registry-cache check")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env("CARGO_TARGET_DIR", &alias)
+        .with_stderr_does_not_contain("[CHECKING] symlinked-target-app v0.1.0 ([..])")
+        .run();
+
+    assert_eq!(
+        std::fs::read_dir(shared.join("debug/build/workspaces"))
+            .expect("canonical target aliases should share one namespace")
+            .count(),
+        1,
+    );
+}
+
+#[cargo_test]
 fn shared_registry_cache_defaults_preserve_ordinary_layout_without_build_directory() {
     if !selected_compiler_supports_ohm_defaults() {
         return;
@@ -1943,6 +2371,83 @@ fn shared_registry_cache_separates_procedural_macro_trust_policies() {
         .env("CARGO_BUILD_BUILD_DIR", &shared)
         .with_stderr_does_not_contain("[COMPILING] policy-registry v1.0.0")
         .with_stdout_data("47\n")
+        .run();
+}
+
+#[cargo_test]
+fn shared_registry_cache_separates_native_tool_trust_policies() {
+    Package::new("native-policy-registry", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 53 }")
+        .publish();
+
+    let create_project = |name: &str| {
+        project_in(name)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "native-policy-cache-app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                native-policy-registry = "1.0.0"
+                "#,
+            )
+            .file(
+                "src/main.rs",
+                "fn main() { println!(\"{}\", native_policy_registry::value()); }",
+            )
+            .build()
+    };
+    let strict = create_project("native-policy-strict");
+    let build_scripts = create_project("native-policy-build-scripts");
+    let all = create_project("native-policy-all");
+    let shared = paths::root().join("native-policy-shared-build-directory");
+
+    strict
+        .shared_registry_cargo("-Zohm-shared-registry-cache run")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .with_stderr_contains("[COMPILING] native-policy-registry v1.0.0")
+        .with_stdout_data("53\n")
+        .run();
+
+    for (project, policy) in [(&build_scripts, "build-scripts"), (&all, "all")] {
+        project
+            .shared_registry_cargo("-Zohm-shared-registry-cache run")
+            .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+            .env("CARGO_UNSTABLE_OHM_NATIVE_TOOL_TRUST", policy)
+            .env("CARGO_BUILD_BUILD_DIR", &shared)
+            .with_stderr_contains("[COMPILING] native-policy-registry v1.0.0")
+            .with_stdout_data("53\n")
+            .run();
+
+        project
+            .shared_registry_cargo("-Zohm-shared-registry-cache run")
+            .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+            .env("CARGO_UNSTABLE_OHM_NATIVE_TOOL_TRUST", policy)
+            .env("CARGO_BUILD_BUILD_DIR", &shared)
+            .with_stderr_does_not_contain("[COMPILING] native-policy-registry v1.0.0")
+            .with_stdout_data("53\n")
+            .run();
+    }
+
+    all.shared_registry_cargo("-Zohm-shared-registry-cache -Zohm-native-tool-trust=strict run")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache", "ohm-native-tool-trust"])
+        .env("CARGO_UNSTABLE_OHM_NATIVE_TOOL_TRUST", "all")
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .with_stderr_does_not_contain("[COMPILING] native-policy-registry v1.0.0")
+        .with_stdout_data("53\n")
+        .run();
+
+    all.shared_registry_cargo("-Zohm-shared-registry-cache run")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+        .env("CARGO_UNSTABLE_OHM_NATIVE_TOOL_TRUST", "all")
+        .env("CARGO_UNSTABLE_OHM_PROC_MACRO_TRUST", "all")
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .with_stderr_contains("[COMPILING] native-policy-registry v1.0.0")
+        .with_stdout_data("53\n")
         .run();
 }
 
@@ -2866,6 +3371,235 @@ fn shared_registry_cache_rejects_windows_configuration_environment_aliases() {
             .with_stdout_data("61\n")
             .run();
     }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn shared_registry_cache_isolates_only_opaque_native_tool_closures() {
+    Package::new("cmake", "1.0.0")
+        .file(
+            "src/lib.rs",
+            r#"
+            pub fn selected_value() -> String {
+                let output = std::process::Command::new("cmake")
+                    .output()
+                    .expect("run workspace-private native tool");
+                assert!(output.status.success());
+                String::from_utf8(output.stdout).expect("decode native tool output")
+            }
+            "#,
+        )
+        .publish();
+    Package::new("unrelated-pure-registry", "1.0.0")
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> &'static str { \"shared\" }",
+        )
+        .publish();
+    for helper in ["cc", "pkg-config", "openssl-src"] {
+        Package::new(helper, "1.0.0")
+            .file(
+                "src/lib.rs",
+                "pub fn value() -> &'static str { \"helper\" }",
+            )
+            .publish();
+    }
+    Package::new("indirect-native-registry", "1.0.0")
+        .build_dep("cmake", "1.0.0")
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(
+                    output.join("generated.rs"),
+                    format!("pub const VALUE: &str = {:?};", cmake::selected_value()),
+                )
+                .unwrap();
+            }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+            include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+            pub fn value() -> &'static str { VALUE }
+            "#,
+        )
+        .publish();
+    Package::new("direct-native-registry", "1.0.0")
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let selected = std::process::Command::new("cmake").output().unwrap();
+                assert!(selected.status.success());
+                let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(
+                    output.join("generated.rs"),
+                    format!(
+                        "pub const VALUE: &str = {:?};",
+                        String::from_utf8(selected.stdout).unwrap(),
+                    ),
+                )
+                .unwrap();
+            }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+            include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+            pub fn value() -> &'static str { VALUE }
+            "#,
+        )
+        .publish();
+    Package::new("native-parent-registry", "1.0.0")
+        .dep("indirect-native-registry", "1.0.0")
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> &'static str { indirect_native_registry::value() }",
+        )
+        .publish();
+
+    let create_project = |worktree: &str| {
+        project_in(worktree)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "native-tool-closure-cache-app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                unrelated-pure-registry = "1.0.0"
+                indirect-native-registry = "1.0.0"
+                direct-native-registry = "1.0.0"
+                native-parent-registry = "1.0.0"
+                cc = "1.0.0"
+                pkg-config = "1.0.0"
+                openssl-src = "1.0.0"
+                "#,
+            )
+            .file(
+                "src/main.rs",
+                r#"
+                fn main() {
+                    println!(
+                        "{}:{}:{}:{}",
+                        unrelated_pure_registry::value(),
+                        indirect_native_registry::value(),
+                        direct_native_registry::value(),
+                        native_parent_registry::value(),
+                    );
+                }
+                "#,
+            )
+            .build()
+    };
+    let left = create_project("native-tool-closure-left");
+    let right = create_project("native-tool-closure-right");
+    let wrapper = project_in("native-tool-closure-wrapper")
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "native-tool-closure-wrapper"
+            version = "0.1.0"
+            edition = "2021"
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .executable(
+            "cmake",
+            "#!/bin/sh\nprintf '%s' \"$OHM_NATIVE_TOOL_MODE\"\n",
+        )
+        .executable("nvcc", "#!/bin/sh\nexit 0\n")
+        .executable("pkg-config", "#!/bin/sh\nexit 0\n")
+        .executable("make", "#!/bin/sh\nexit 0\n")
+        .build();
+    let inherited_path = std::env::var_os("PATH").expect("native tool executable search path");
+    let executable_path = std::env::join_paths(
+        std::iter::once(wrapper.root())
+            .chain(std::iter::once(
+                std::path::PathBuf::from(paths::sysroot()).join("bin"),
+            ))
+            .chain([
+                std::path::PathBuf::from("/usr/bin"),
+                std::path::PathBuf::from("/bin"),
+            ])
+            .chain(std::env::split_paths(&inherited_path)),
+    )
+    .expect("construct native tool wrapper executable search path");
+    let shared = paths::root().join("native-tool-closure-shared-build-directory");
+
+    left.shared_registry_cargo("-Zohm-shared-registry-cache run")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env("PATH", &executable_path)
+        .env("OHM_NATIVE_TOOL_MODE", "left")
+        .with_stderr_contains("[COMPILING] unrelated-pure-registry v1.0.0")
+        .with_stderr_contains("[COMPILING] cmake v1.0.0")
+        .with_stderr_contains("[COMPILING] cc v1.0.0")
+        .with_stderr_contains("[COMPILING] pkg-config v1.0.0")
+        .with_stderr_contains("[COMPILING] openssl-src v1.0.0")
+        .with_stderr_contains("[COMPILING] indirect-native-registry v1.0.0")
+        .with_stderr_contains("[COMPILING] direct-native-registry v1.0.0")
+        .with_stderr_contains("[COMPILING] native-parent-registry v1.0.0")
+        .with_stdout_data("shared:left:left:left\n")
+        .run();
+
+    right
+        .shared_registry_cargo("-Zohm-shared-registry-cache run")
+        .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+        .env("CARGO_BUILD_BUILD_DIR", &shared)
+        .env("PATH", &executable_path)
+        .env("OHM_NATIVE_TOOL_MODE", "right")
+        .with_stderr_does_not_contain("[COMPILING] unrelated-pure-registry v1.0.0")
+        .with_stderr_contains("[COMPILING] cmake v1.0.0")
+        .with_stderr_contains("[COMPILING] cc v1.0.0")
+        .with_stderr_contains("[COMPILING] pkg-config v1.0.0")
+        .with_stderr_contains("[COMPILING] openssl-src v1.0.0")
+        .with_stderr_contains("[COMPILING] indirect-native-registry v1.0.0")
+        .with_stderr_contains("[COMPILING] direct-native-registry v1.0.0")
+        .with_stderr_contains("[COMPILING] native-parent-registry v1.0.0")
+        .with_stdout_data("shared:right:right:right\n")
+        .run();
+
+    // Test registries replace canonical crates.io, so even permissive policies must not
+    // authenticate executable build scripts or opaque helpers from these sources.
+    for (policy, prefix) in [("build-scripts", "scripts"), ("all", "all")] {
+        for side in ["left", "right"] {
+            let project = create_project(&format!("native-tool-closure-{prefix}-{side}"));
+            let selected = format!("{prefix}-{side}");
+            let expected = format!("shared:{selected}:{selected}:{selected}\n");
+            let mut cargo = project.shared_registry_cargo("-Zohm-shared-registry-cache run");
+            cargo
+                .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+                .env("CARGO_UNSTABLE_OHM_NATIVE_TOOL_TRUST", policy)
+                .env("CARGO_BUILD_BUILD_DIR", &shared)
+                .env("PATH", &executable_path)
+                .env("OHM_NATIVE_TOOL_MODE", &selected)
+                .with_stderr_contains("[COMPILING] cmake v1.0.0")
+                .with_stderr_contains("[COMPILING] cc v1.0.0")
+                .with_stderr_contains("[COMPILING] pkg-config v1.0.0")
+                .with_stderr_contains("[COMPILING] openssl-src v1.0.0")
+                .with_stderr_contains("[COMPILING] indirect-native-registry v1.0.0")
+                .with_stderr_contains("[COMPILING] direct-native-registry v1.0.0")
+                .with_stderr_contains("[COMPILING] native-parent-registry v1.0.0")
+                .with_stdout_data(&expected);
+            if side == "left" {
+                cargo.with_stderr_contains("[COMPILING] unrelated-pure-registry v1.0.0");
+            } else {
+                cargo.with_stderr_does_not_contain("[COMPILING] unrelated-pure-registry v1.0.0");
+            }
+            cargo.run();
+        }
+    }
+
+    assert!(shared.join("debug/build/registries").is_dir());
+    assert!(shared.join("debug/build/workspaces").is_dir());
 }
 
 #[cfg(unix)]
