@@ -7742,6 +7742,184 @@ fn early_cutoff_rechecks_module_lookup_after_a_library_edit() {
 
 #[cfg(feature = "ohm-defaults")]
 #[cargo_test]
+fn terminal_library_cutoff_replays_warnings_and_checks_changed_inputs() {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    if cargo_test_support::process(rustc)
+        .args(&["-Zohm-check-only", "--print=sysroot"])
+        .exec_with_output()
+        .is_err()
+    {
+        return;
+    }
+    let dep = |n| format!(r#"#[deprecated(note = "use other")] pub fn value() -> u8 {{ {n} }}"#);
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                dep = { path = "dep" }
+            "#,
+        )
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file("dep/src/lib.rs", &dep(1))
+        .file("src/lib.rs", "pub fn result() -> u8 { dep::value() }")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("-Zohm-defaults check -v -p app");
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CARGO_UNSTABLE_OHM_TERMINAL_CHECKS", "true")
+            .env_remove("LIBRARY_PATH");
+        cmd
+    };
+    let app = "[..]--crate-name app [..]";
+    let warning = "[WARNING] use of deprecated function `dep::value`: use other";
+    check()
+        .with_stderr_contains("[..]-Zohm-check-only --emit=dep-info [..]")
+        .with_stderr_contains(warning)
+        .run();
+    for n in [2, 3] {
+        p.change_file("dep/src/lib.rs", &dep(n));
+        check()
+            .with_stderr_contains("[..]--crate-name dep [..]")
+            .with_stderr_does_not_contain(app)
+            .with_stderr_contains(warning)
+            .run();
+    }
+    p.change_file("dep/src/lib.rs", &dep(4).replace("u8", "i8"));
+    check()
+        .with_status(101)
+        .with_stderr_contains(app)
+        .with_stderr_contains("[..]mismatched types[..]")
+        .run();
+
+    p.change_file("dep/src/lib.rs", &dep(5));
+    check().run();
+    p.change_file("dep/src/lib.rs", &dep(6));
+    p.change_file("src/lib.rs", "pub fn result() -> i8 { dep::value() }");
+    check()
+        .with_status(101)
+        .with_stderr_contains(app)
+        .with_stderr_contains("[..]mismatched types[..]")
+        .run();
+}
+
+#[cfg(feature = "ohm-defaults")]
+#[cargo_test]
+fn terminal_library_check_does_not_satisfy_a_metadata_consumer() {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    if cargo_test_support::process(rustc)
+        .args(&["-Zohm-check-only", "--print=sysroot"])
+        .exec_with_output()
+        .is_err()
+    {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "pub fn value() -> u32 { 1 }")
+        .file("src/main.rs", "fn main() { let _: u32 = foo::value(); }")
+        .build();
+    let run = |command: &str| {
+        let mut cmd = p.cargo(&format!(
+            "-Zohm-defaults -Zohm-terminal-checks {command} -v"
+        ));
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults", "ohm-terminal-checks"])
+            .env("CARGO_INCREMENTAL", "1");
+        cmd
+    };
+    let terminal = "[..]-Zohm-check-only --emit=dep-info [..]";
+    // The default check must still write metadata for tools that read it from disk.
+    p.cargo("-Zohm-defaults check --lib -v")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[..]--emit=dep-info,metadata[..]")
+        .run();
+    p.change_file("src/lib.rs", "pub fn value() -> u32 { 9 }");
+    run("check --lib").with_stderr_contains(terminal).run();
+    run("check --lib")
+        .with_stderr_does_not_contain("[..]--crate-name foo [..]")
+        .run();
+    run("check")
+        .with_stderr_does_not_contain(terminal)
+        .with_stderr_contains("[..]--crate-type lib [..]--emit=dep-info,metadata[..]")
+        .run();
+    // An ordinary package check needed metadata for the binary. Keep
+    // producing it so checking the binary again can reuse the library.
+    p.change_file("src/lib.rs", "pub fn value() -> u8 { 3 }");
+    run("check --lib")
+        .with_stderr_contains("[..]--emit=dep-info,metadata[..]")
+        .run();
+    run("rustc --profile check --lib")
+        .with_stderr_does_not_contain("[..]--crate-name foo [..]")
+        .run();
+    run("check")
+        .with_status(101)
+        .with_stderr_contains("[..]mismatched types[..]")
+        .run();
+
+    // Failed terminal checks must not leave a fresh fingerprint.
+    p.change_file("src/lib.rs", "pub fn value() -> u32 { false }");
+    for _ in 0..2 {
+        run("check --lib")
+            .with_status(101)
+            .with_stderr_contains("[..]mismatched types[..]")
+            .run();
+    }
+    p.change_file("src/lib.rs", "pub fn value() -> u32 { 2 }");
+    run("check --lib").with_stderr_contains(terminal).run();
+    run("rustc --profile check --lib")
+        .with_stderr_does_not_contain(terminal)
+        .with_stderr_contains("[..]--emit=dep-info,metadata[..]")
+        .run();
+    // One request buys one edit. Repeated no-ops must stay fresh, and
+    // only another actual metadata request should extend the policy.
+    p.change_file("src/lib.rs", "pub fn value() -> u32 { 4 }");
+    run("check --lib")
+        .with_stderr_contains("[..]--emit=dep-info,metadata[..]")
+        .run();
+    for _ in 0..2 {
+        run("check --lib")
+            .with_stderr_does_not_contain("[..]--crate-name foo [..]")
+            .run();
+    }
+    run("rustc --profile check --lib")
+        .with_stderr_does_not_contain("[..]--crate-name foo [..]")
+        .run();
+    p.change_file("src/lib.rs", "pub fn value() -> u32 { 5 }");
+    run("check --lib")
+        .with_stderr_contains("[..]--emit=dep-info,metadata[..]")
+        .run();
+    p.change_file("src/lib.rs", "pub fn value() -> u32 { 6 }");
+    run("check --lib").with_stderr_contains(terminal).run();
+    run("rustc --profile check --lib")
+        .with_stderr_contains("[..]--emit=dep-info,metadata[..]")
+        .run();
+
+    // A binary-only check uses a different public API hash even though
+    // the regular library artifact has exactly the same path.
+    if supports_terminal_declaration_hash() {
+        run("check --bin foo").run();
+        run("check --lib")
+            .with_stderr_does_not_contain("[..]--crate-name foo [..]")
+            .run();
+    }
+    // Even with omission enabled, JSON clients must receive current metadata.
+    p.change_file("src/lib.rs", "pub fn value() -> u32 { 7 }");
+    run("check --lib --message-format=json")
+        .with_stderr_does_not_contain(terminal)
+        .with_stdout_contains("[..]libfoo[..].rmeta[..]")
+        .run();
+    run("build").run();
+    run("test --no-run").run();
+}
+
+#[cfg(feature = "ohm-defaults")]
+#[cargo_test]
 fn whole_crate_hash_hint_follows_binary_usage_and_current_graph() {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     if cargo_test_support::process(rustc)
