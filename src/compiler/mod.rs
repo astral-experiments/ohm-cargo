@@ -2183,6 +2183,7 @@ fn rustc(
                 registry_inputs,
                 &env_config,
                 worktree_seed_namespace.as_deref(),
+                checksum_freshness,
             )
             .with_context(|| {
                 internal(format!(
@@ -3162,6 +3163,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
                 false,
                 &env_config,
                 worktree_seed_namespace.as_deref(),
+                false,
             )
             .with_context(|| {
                 internal(format_args!(
