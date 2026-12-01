@@ -112,7 +112,8 @@ documentation, and test scratch files. An explicit `CARGO_TARGET_DIR` or
 keep it distinct for each worktree.
 
 The global directory holds compatible registry artifacts under
-`<profile>/build/registries/<context>` and reusable ThinLTO backend cache entries.
+`<profile>/build/registries/<context>` and reusable ThinLTO backend cache entries
+under `.ohm-thinlto-cache/<context>/<backend-options>/<object>.cache`.
 Private intermediates live under
 `target/<profile>/build/workspaces/<workspace>/<context>`, and incremental state
 under `target/<profile>/incremental/<workspace>`. Worktree seeding clones private
@@ -123,18 +124,22 @@ record or GC pass. Explicit targets outside the checkout need separate cleanup.
 On Linux and macOS, `cargo +ohm gc` reclaims these categories from shared
 build directories:
 
-* Global registry contexts from older Ohm releases, immediately after an upgrade,
+* Global registry and ThinLTO contexts from older Ohm releases, immediately after an upgrade,
   even if the old compiler remains installed and was used recently. A concrete
   compiler executable or driver library being removed or replaced also makes its
   context eligible immediately.
-* Other tracked registry contexts that have not been used for at least one hour.
+* Other tracked compiler contexts that have not been used for at least one hour.
   Private state in existing worktrees is preserved.
 * Individual tracked dependency builds that have not been used for at least one
   hour, even while other dependencies keep their compiler context active. Versions,
   feature combinations, profiles, and targets retain their own usage histories.
+* Individual ThinLTO backend objects that have not been used for at least one
+  hour, even within a context still used by other builds. Abandoned temporary
+  entries use the same inactivity threshold.
 * Recognized legacy registry namespaces with no context or usage records, and
   private intermediates, incremental state, and scratch files left in the global
-  directory by the old layout. These are eligible immediately, regardless of age
+  directory by the old layout, including the old flat ThinLTO namespaces. These
+  are eligible immediately, regardless of age
   or whether the original worktree still exists. A colocated target's private
   state is preserved.
 
@@ -147,14 +152,13 @@ context does not extend that deadline. Cargo removes the complete build director
 including its fingerprints and build-script state, and rebuilds it on demand.
 
 Compiler identity already partitions the cache. The context record also captures
-the installed Ohm release, without changing cache paths or invalidating current
-artifacts. GC compares it with the selected compiler's Ohm release. Older records
+the installed Ohm release. GC compares it with the selected compiler's Ohm release. Older records
 can use the installation's `.ohm-version` marker while that compiler is still
 installed. Unknown releases are not assumed obsolete, and selecting an older
 Ohm release does not immediately evict newer releases' contexts.
 
 Older releases have no grace period. After upgrading, explicitly running `cargo +ohm gc`
-can reclaim the previous release's global registry contexts immediately; an
+can reclaim the previous release's global registry and ThinLTO contexts immediately; an
 upgrade does not invoke GC automatically. The one-hour inactivity rule still
 applies to the current release's contexts. Legacy namespaces without records are
 also discarded immediately, even if their artifacts could still be reused.
@@ -178,6 +182,18 @@ update to durable storage. Transactions remain atomic; after a machine crash,
 some recent cache-usage timestamps may be lost, as with the old unsynced file
 markers. This can cause reusable artifacts to be reclaimed and rebuilt.
 
+ThinLTO reuses the same SQLite compiler record and active-build lease. Rustc
+already refreshes an object's filesystem modification time on a cache hit, so
+objects need no additional database rows or per-build bookkeeping. Explicit GC
+scans these timestamps outside build locks and rechecks them before retirement.
+Fresh builds that do not invoke the backend do not count as use of these optional
+objects; removing them does not invalidate existing compiled artifacts. Shared
+ThinLTO caches no longer run a directory scan or size-based prune after a build.
+If compiler provenance cannot be recorded, new ThinLTO state stays in the
+workspace's private build directory instead.
+The new context directory preserves reuse across compatible worktrees. Existing
+flat ThinLTO namespaces are not imported; they are legacy data for manual GC.
+
 Explicit GC queries expired entries, scans outside build locks, and rechecks their
 usage before bounded retirement. Rows are removed with their artifacts, including
 all dependency rows when their compiler context is retired. Importing a worktree
@@ -193,16 +209,30 @@ context is reclaimed. Dry runs open the database read-only.
 Cleanup runs only when you explicitly invoke `cargo +ohm gc`; builds, tests,
 worktree commands, and upgrades do not trigger it.
 
-Cleanup skips a root while it is in use. Builds, tests, and programs launched by
-this version of Cargo retain a shared lease for their lifetime, including after
-Cargo exits. Older Cargo versions may only hold compilation locks, so their
-running programs do not have the same protection.
+Cleanup skips contexts that are in use and continues reclaiming unrelated
+contexts. Builds, tests, and programs launched by this version of Cargo retain a
+shared lease on their compiler context for their lifetime, including after Cargo
+exits. A running program therefore does not prevent cleanup of obsolete compiler
+contexts elsewhere in the same shared directory. Dependencies and ThinLTO objects
+within an actively leased context remain protected. GC reports each busy context
+alongside the files and bytes it reclaimed; already-retired trash can be removed
+even while a context is busy.
+
+New contexts use a `v2-` namespace and a versioned provenance record so older
+collectors preserve them. Existing caches remain eligible under their original
+root and profile locks: an older build can still postpone legacy cleanup, without
+blocking cleanup of unused `v2-` contexts. Older Cargo versions may only hold
+compilation locks, so their running programs do not have the same protection.
+Context lock files have stable names outside artifact directories and remain
+after collection; they need no timestamp updates or per-build records.
+Recognized contexts without usage records are reclaimable under the same locks,
+including when a build could not enroll its new context in the database.
 
 `cargo clean` cleans the current workspace's target, including private
 intermediates and incremental state. A target-local lock prevents cleaning state
 still used by its builds or launched programs, without blocking other worktrees.
 The tiny `.ohm-build-lock` and `CACHEDIR.TAG` files remain after a full clean.
-Shared registry artifacts and legacy global state are left for `cargo +ohm gc`.
+Shared registry and ThinLTO artifacts and legacy global state are left for `cargo +ohm gc`.
 The first build after switching to this layout rebuilds private intermediates;
 existing global registry artifacts remain reusable.
 
@@ -235,15 +265,24 @@ cleanup, without holding build locks while counting them. Actual collection
 reports `Removing` and `Removed`, counts files as it deletes them, and uses small
 batches to yield to active builds. Counts exclude GC bookkeeping; like
 `cargo clean`, byte totals use file lengths rather than physical disk usage.
-Concurrent builds or cleanup can change the preview's estimate.
-If a root is busy or work remains after the per-root budget, invoke
-`cargo +ohm gc` again to continue. `--quiet` suppresses the output.
+Concurrent builds or cleanup can change the preview's estimate. A preview can
+count a readable file whose parent later denies a rename or deletion.
+One invocation keeps draining productive batches until cleanup finishes; there
+is no overall time limit. Busy contexts and paths that cannot be safely removed
+are reported with a reason. Use `cargo +ohm gc -v` to see the exact lock file.
+For example, `lsof /path/to/debug/.cargo-build-lock` shows which processes
+have that file open. When the usage database has another writer, GC can still
+remove eligible ThinLTO objects and legacy workspace files under their file locks.
+If GC encounters a permission error or an unreadable database, it finishes
+independent work, prints the totals, and exits with an error listing the affected
+paths. `--quiet` suppresses routine output.
 
 Cleanup only removes recognized namespaces inside marked shared build roots.
 It preserves external targets, ordinary checkout targets, unknown directory
-shapes, and downloaded sources in `CARGO_HOME`. The content-addressed ThinLTO
-backend cache retains its separate size and age policy. This command does not
-apply a disk-size limit to the active registry build cache.
+shapes, and downloaded sources in `CARGO_HOME`. ThinLTO caches in private build
+directories retain their separate size and age policy and are removed by
+`cargo clean`. This command does not apply a disk-size limit to active shared
+build caches.
 
 [`RUSTFLAGS`]: ../reference/config.md#buildrustflags
 [`build.dep-info-basedir`]: ../reference/config.md#builddep-info-basedir

@@ -1,15 +1,15 @@
 //! Manage optional backend objects separately from Cargo's required build artifacts.
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use cargo_platform::Cfg;
 use cargo_util::ProcessBuilder;
 
-use crate::util::flock;
+use crate::util::errors::CargoResult;
+use crate::workspace::build_cache_gc;
 
 use super::{BuildRunner, CompileMode, Unit};
 
@@ -19,6 +19,7 @@ const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 pub(super) struct Cache {
     root: PathBuf,
+    shared: bool,
 }
 
 pub(super) fn configure(runner: &BuildRunner<'_, '_>, unit: &Unit, command: &mut ProcessBuilder) {
@@ -41,15 +42,29 @@ pub(super) fn configure(runner: &BuildRunner<'_, '_>, unit: &Unit, command: &mut
         return;
     }
 
-    let cache = runner.thinlto_cache.get_or_init(|| Cache {
-        // Backend objects are content-addressed and reusable across worktrees.
-        root: if bcx.ws.shared_registry_cache_enabled() {
-            bcx.ws.configured_build_dir()
-        } else {
-            bcx.ws.build_dir()
+    let cache = runner.thinlto_cache.get_or_init(|| {
+        if let Some(usage) = &runner.context_use {
+            // Reuse the enrolled compiler context and its consumer lease. Rustc's
+            // inner keys still distinguish backend options and individual objects.
+            return Cache {
+                root: bcx
+                    .ws
+                    .configured_build_dir()
+                    .join(build_cache_gc::THINLTO)
+                    .join(usage.context())
+                    .into_path_unlocked(),
+                shared: true,
+            };
         }
-        .join(".ohm-thinlto-cache")
-        .into_path_unlocked(),
+        // If provenance could not be recorded, keep optional state private too.
+        Cache {
+            root: bcx
+                .ws
+                .build_dir()
+                .join(build_cache_gc::THINLTO)
+                .into_path_unlocked(),
+            shared: false,
+        }
     });
     let mut option = OsString::from("-Zthinlto-cache=");
     option.push(&cache.root);
@@ -101,6 +116,10 @@ fn eligible_args<'a>(args: impl IntoIterator<Item = &'a OsString>) -> bool {
 
 impl Drop for Cache {
     fn drop(&mut self) {
+        if self.shared {
+            // Shared objects are collected only by `cargo gc`.
+            return;
+        }
         // Run once after the graph finishes, including failed builds. Concurrent
         // writers publish atomically; an evicted object is just a compiler miss.
         if let Err(error) = prune(&self.root, MAX_BYTES, MAX_ENTRIES, MAX_AGE) {
@@ -116,7 +135,7 @@ fn is_key(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn prune(root: &Path, max_bytes: u64, max_entries: usize, max_age: Duration) -> io::Result<()> {
+fn prune(root: &Path, max_bytes: u64, max_entries: usize, max_age: Duration) -> CargoResult<()> {
     // Do not create a directory for builds whose backend never used the cache.
     if !root
         .symlink_metadata()
@@ -124,15 +143,9 @@ fn prune(root: &Path, max_bytes: u64, max_entries: usize, max_age: Duration) -> 
     {
         return Ok(());
     }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join(".prune-lock"))?;
-    if flock::try_lock_exclusive(&lock).is_err() {
+    let Some(_lock) = build_cache_gc::try_lock(&root.join(".prune-lock"), true)? else {
         return Ok(());
-    }
+    };
 
     let now = SystemTime::now();
     let expired = |modified| now.duration_since(modified).is_ok_and(|age| age > max_age);
@@ -178,8 +191,7 @@ fn prune(root: &Path, max_bytes: u64, max_entries: usize, max_age: Duration) -> 
     for directory in directories {
         let _ = fs::remove_dir(directory);
     }
-    // A concurrent fork can keep a copy of this descriptor until exec.
-    flock::unlock(&lock)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -272,14 +284,32 @@ mod tests {
         let cached = entry(root.path(), 0, 8, Duration::ZERO);
         let unrelated = cached.parent().unwrap().join("keep.txt");
         fs::write(&unrelated, "unrelated").unwrap();
-        let lock = fs::File::create(root.path().join(".prune-lock")).unwrap();
-        flock::lock_exclusive(&lock).unwrap();
+        let lock = build_cache_gc::try_lock(&root.path().join(".prune-lock"), true)
+            .unwrap()
+            .unwrap();
         prune(root.path(), 0, 0, MAX_AGE).unwrap();
         assert!(cached.exists());
-        flock::unlock(&lock).unwrap();
+        drop(lock);
         prune(root.path(), 0, 0, MAX_AGE).unwrap();
         assert!(!cached.exists());
         assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn shared_cache_waits_for_explicit_gc() {
+        let root = tempfile::tempdir().unwrap();
+        let cached = entry(root.path(), 0, 8, MAX_AGE + Duration::from_secs(1));
+        drop(Cache {
+            root: root.path().to_path_buf(),
+            shared: true,
+        });
+        assert!(cached.exists());
+        assert!(!root.path().join(".prune-lock").exists());
+        drop(Cache {
+            root: root.path().to_path_buf(),
+            shared: false,
+        });
+        assert!(!cached.exists());
     }
 
     #[test]

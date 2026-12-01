@@ -3,6 +3,7 @@
 //! Builds batch context and dependency activity into SQLite without scanning artifacts.
 //! Explicit GC reclaims legacy layouts, obsolete compilers, and idle dependencies.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -13,11 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::CargoResult;
 use crate::compiler::Layout;
-use crate::util::data_structures::HashSet;
+use crate::util::data_structures::{HashMap, HashSet};
 use crate::util::flock::try_lock_exclusive;
 
 pub(crate) const DIRECTORY: &str = ".ohm-gc-v1";
 pub(crate) const CONSUMERS_LOCK: &str = "consumers.lock";
+pub(crate) const THINLTO: &str = ".ohm-thinlto-cache";
 const TRASH: &str = ".ohm-gc-trash-v1";
 const METADATA_TRASH: &str = ".ohm-gc-metadata-trash-v1";
 const DELETE_BUDGET: usize = 256;
@@ -38,6 +40,10 @@ pub(crate) struct ContextUse {
 }
 
 impl ContextUse {
+    pub(crate) fn context(&self) -> &str {
+        &self.context
+    }
+
     /// `None` protects every dependency when importing an unresolved snapshot.
     pub(crate) fn new(
         mut tracker: Tracker,
@@ -96,7 +102,7 @@ pub(crate) fn record_seed_contexts(root: &Path, source: &Path) -> CargoResult<Ve
                 }
                 let Some(record) =
                     read_record::<ContextRecord>(&records.join(format!("{context}.json")))
-                        .filter(|record| record.version == 1 && record.context == context)
+                        .filter(|record| record.supported() && record.context == context)
                 else {
                     continue;
                 };
@@ -295,6 +301,16 @@ fn installed_ohm_version(compiler: &FileIdentity, driver: &FileIdentity) -> Opti
 }
 
 impl ContextRecord {
+    /// Version 2 uses context-scoped leases and is opaque to older collectors.
+    fn supported(&self) -> bool {
+        self.version
+            == if scoped_context_name(&self.context) {
+                2
+            } else {
+                1
+            }
+    }
+
     fn retired(&self) -> bool {
         [
             (&self.compiler, &self.compiler_anchor),
@@ -351,11 +367,133 @@ pub(crate) fn record_context(
 pub(crate) struct Summary {
     pub retired: usize,
     pub retained: usize,
+    /// A partial retirement or newly deferred candidate advanced this pass.
+    pub advanced: bool,
     pub deleted_entries: usize,
     pub counts: FileCounts,
+    pub errors: BTreeSet<String>,
     pub pending: bool,
     pub busy: bool,
+    pub skipped: Vec<String>,
+    pub blocking_locks: BTreeSet<PathBuf>,
     pub details: Vec<String>,
+}
+
+/// Remembers skipped candidates only for this invocation, so later batches advance.
+#[derive(Default)]
+pub(crate) struct CollectionState {
+    deferred: HashSet<Namespace>,
+}
+
+impl Summary {
+    fn payload_entries(&mut self, path: &Path) -> CargoResult<Option<fs::ReadDir>> {
+        match fs::read_dir(path) {
+            Ok(entries) => Ok(Some(entries)),
+            Err(error) => self.path_error(path, error.into()),
+        }
+    }
+
+    /// Preserve inaccessible payloads while collecting their independent siblings.
+    fn path_error<T: Default>(&mut self, path: &Path, error: anyhow::Error) -> CargoResult<T> {
+        if let Some(cause) = error.downcast_ref::<io::Error>()
+            && matches!(
+                cause.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            )
+        {
+            self.errors.insert(format!("{} ({cause})", path.display()));
+            return Ok(T::default());
+        }
+        Err(error)
+    }
+
+    fn skip_path(&mut self, path: &Path, reason: &str) {
+        let detail = format!("{} ({reason})", path.display());
+        if !self.skipped.contains(&detail) {
+            self.skipped.push(detail);
+        }
+    }
+
+    fn skip(&mut self, namespace: &Namespace) {
+        self.busy = true;
+        let detail = match namespace.scoped_context() {
+            Some(context) => format!("context {context} (in use)"),
+            None => "legacy caches (a build, program, or older collector is using this cache)"
+                .to_owned(),
+        };
+        if !self.skipped.contains(&detail) {
+            self.skipped.push(detail);
+        }
+    }
+}
+
+/// One probe per protection domain; busy domains do not block unrelated ones.
+/// Dry runs release probes immediately, before counting any artifact trees.
+#[derive(Default)]
+struct CollectionLocks {
+    // A missing key context denotes legacy protection; a missing value is busy.
+    domains: HashMap<Option<String>, Option<Vec<CollectorLock>>>,
+}
+
+impl CollectionLocks {
+    fn acquire(
+        &mut self,
+        root: &Path,
+        profiles: &[PathBuf],
+        namespace: &Namespace,
+        dry_run: bool,
+        summary: &mut Summary,
+    ) -> CargoResult<bool> {
+        let context = namespace.scoped_context().map(str::to_owned);
+        if let Some(guards) = self.domains.get(&context) {
+            return Ok(guards.is_some());
+        }
+        for profile in profiles {
+            ensure!(
+                !crate::compiler::layout::shared_registry_directory_is_nfs(profile)?,
+                "build-cache reclamation does not support NFS profiles"
+            );
+        }
+        let mut paths = if let Some(context) = &context {
+            vec![super::build_cache_gc_lease::context_lock(root, context)]
+        } else {
+            let mut paths = vec![root.join(DIRECTORY).join(CONSUMERS_LOCK)];
+            paths.extend(
+                profiles
+                    .iter()
+                    .map(|profile| profile.join(".cargo-build-lock")),
+            );
+            // Older Cargo's optional ThinLTO pruner runs after releasing profile locks.
+            if plain_directory(&root.join(THINLTO)) {
+                paths.push(root.join(THINLTO).join(".prune-lock"));
+            }
+            paths
+        };
+        if dry_run {
+            paths.retain(|path| !absent(path));
+        }
+        let mut guards = Vec::new();
+        for path in paths {
+            match try_lock(&path, !dry_run) {
+                Ok(Some(guard)) => {
+                    guards.push(guard);
+                    continue;
+                }
+                Ok(None) => {
+                    summary.skip(namespace);
+                    summary.blocking_locks.insert(path);
+                }
+                Err(error) => summary.path_error::<()>(&path, error)?,
+            }
+            self.domains.insert(context, None);
+            return Ok(false);
+        }
+        if dry_run {
+            guards.clear();
+        }
+        self.domains.insert(context, Some(guards));
+        Ok(true)
+    }
 }
 
 /// Cache payload totals exclude GC's own provenance and temporary staging files.
@@ -389,17 +527,18 @@ pub(crate) fn collect(
     root: &Path,
     dry_run: bool,
     current_ohm: Option<&str>,
-) -> CargoResult<Summary> {
-    collect_at(root, dry_run, SystemTime::now(), current_ohm)
-}
-
-fn collect_at(
-    root: &Path,
-    dry_run: bool,
-    now: SystemTime,
-    current_ohm: Option<&str>,
-) -> CargoResult<Summary> {
-    collect_with_lock_budget(root, dry_run, now, Duration::from_millis(10), current_ohm)
+    state: &mut CollectionState,
+    summary: &mut Summary,
+) -> CargoResult<()> {
+    collect_with_lock_budget(
+        root,
+        dry_run,
+        SystemTime::now(),
+        Duration::from_millis(10),
+        current_ohm,
+        state,
+        summary,
+    )
 }
 
 /// Applies a soft deadline between bounded retirement steps, always allowing progress.
@@ -409,10 +548,11 @@ fn collect_with_lock_budget(
     now: SystemTime,
     lock_budget: Duration,
     current_ohm: Option<&str>,
-) -> CargoResult<Summary> {
-    let mut summary = Summary::default();
+    state: &mut CollectionState,
+    summary: &mut Summary,
+) -> CargoResult<()> {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
-        return Ok(summary);
+        return Ok(());
     }
     ensure!(
         regular(&root.join(Layout::SHARED_REGISTRY_CACHE_MARKER)),
@@ -431,20 +571,17 @@ fn collect_with_lock_budget(
     let _collector = if dry_run {
         None
     } else {
-        let Some(collector) = try_lock(&directory.join("collector.lock"), true)? else {
+        let path = directory.join("collector.lock");
+        let Some(collector) = try_lock(&path, true)? else {
             summary.busy = true;
-            return Ok(summary);
+            summary.blocking_locks.insert(path);
+            summary
+                .skipped
+                .push(format!("{} (another GC is running)", root.display()));
+            return Ok(());
         };
         Some(collector)
     };
-    let consumers_path = directory.join(CONSUMERS_LOCK);
-    if !dry_run || !absent(&consumers_path) {
-        let Some(probe) = try_lock(&consumers_path, !dry_run)? else {
-            summary.busy = true;
-            return Ok(summary);
-        };
-        drop(probe);
-    }
     let tracker = Tracker::existing(root, dry_run)?;
     let profiles = profiles(root)?;
     let mut ready = Vec::new();
@@ -462,7 +599,7 @@ fn collect_with_lock_budget(
         }
     }
     // Namespace discovery never holds consumer or build locks.
-    for namespace in namespaces(root, &profiles, tracker.as_ref())? {
+    for namespace in namespaces(root, &profiles, tracker.as_ref(), summary)? {
         if namespace
             .detail(root, &profiles, now, current_ohm, tracker.as_ref())
             .is_none()
@@ -475,37 +612,36 @@ fn collect_with_lock_budget(
                     let paths = dependency.paths(root, &profiles);
                     ready.push((dependency, paths));
                 }
+                // One extra candidate distinguishes a full batch from completion.
+                let limit = if dry_run {
+                    usize::MAX
+                } else {
+                    DELETE_BUDGET + 1
+                };
+                for entry in thinlto_entries(root, context, now, limit, state, summary)? {
+                    if entry
+                        .detail(root, &profiles, now, current_ohm, tracker.as_ref())
+                        .is_some()
+                    {
+                        let paths = entry.paths(root, &profiles);
+                        ready.push((entry, paths));
+                    }
+                }
             }
             continue;
         }
         let paths = namespace.paths(root, &profiles);
         ready.push((namespace, paths));
     }
+    ready.retain(|(namespace, _)| !state.deferred.contains(namespace));
     if dry_run {
-        let probe = if absent(&consumers_path) {
-            None
-        } else {
-            let Some(probe) = try_lock(&consumers_path, false)? else {
-                summary.busy = true;
-                return Ok(summary);
-            };
-            Some(probe)
-        };
-        for profile in &profiles {
-            ensure!(
-                !crate::compiler::layout::shared_registry_directory_is_nfs(profile)?,
-                "build-cache reclamation does not support NFS profiles"
-            );
-            let Some(_guard) = try_lock(&profile.join(".cargo-build-lock"), false)? else {
-                summary.busy = true;
-                return Ok(summary);
-            };
-        }
-        drop(probe);
-
         // Preview every candidate without holding locks while counting artifacts.
+        let mut locks = CollectionLocks::default();
         let mut sources = Vec::new();
         for (namespace, paths) in ready {
+            if !locks.acquire(root, &profiles, &namespace, true, summary)? {
+                continue;
+            }
             let Some(detail) =
                 namespace.detail(root, &profiles, now, current_ohm, tracker.as_ref())
             else {
@@ -516,13 +652,17 @@ fn collect_with_lock_budget(
                 if trash == root.join(METADATA_TRASH) {
                     continue;
                 }
-                if retire(root, &source, &trash, true)? {
+                if retire(root, &source, &trash, true, summary)
+                    .or_else(|error| summary.path_error(&source, error))?
+                {
                     sources.push(source);
                 }
             }
             if sources.len() != before {
                 summary.retired += 1;
-                summary.details.push(detail);
+                if !summary.details.contains(&detail) {
+                    summary.details.push(detail);
+                }
             }
         }
         sources.sort_by_key(|path| path.components().count());
@@ -534,74 +674,113 @@ fn collect_with_lock_budget(
             }
             counted.insert(source.clone());
             let device = filesystem_device(&fs::symlink_metadata(&source)?);
-            remove_bounded(&source, device, &mut remaining, &mut summary, true)?;
+            remove_bounded(&source, device, &mut remaining, summary, true)?;
         }
         for trash in trash_roots {
-            drain_trash(&trash, &mut remaining, &mut summary, true)?;
+            drain_trash(&trash, &mut remaining, summary, true)?;
         }
-        return Ok(summary);
+        return Ok(());
     }
     if !ready.is_empty() {
-        let deadline = Instant::now() + lock_budget;
-        let Some(consumers) = try_lock(&consumers_path, false)? else {
-            summary.busy = true;
-            summary.pending = true;
-            return Ok(summary);
+        // Finish file-only work before reserving a SQLite writer. A busy
+        // database can then postpone only the remaining row deletions.
+        ready.sort_by_key(|(namespace, _)| namespace.writes_usage_rows());
+        // Individual objects have no rows to delete. Retire a file-sized batch,
+        // still yielding at the same short deadline as other namespaces.
+        let rename_budget = if ready
+            .iter()
+            .all(|(namespace, _)| matches!(namespace, Namespace::ThinLto { .. }))
+        {
+            DELETE_BUDGET
+        } else {
+            RENAME_BUDGET
         };
-        if profiles != self::profiles(root)? {
-            summary.pending = true;
-            return Ok(summary);
-        }
-        let mut guards = Vec::new();
-        for profile in &profiles {
-            ensure!(
-                !crate::compiler::layout::shared_registry_directory_is_nfs(profile)?,
-                "build-cache reclamation does not support NFS profiles"
-            );
-            let Some(guard) = try_lock(&profile.join(".cargo-build-lock"), false)? else {
-                summary.busy = true;
-                return Ok(summary);
-            };
-            guards.push(guard);
-        }
+        let deadline = Instant::now() + lock_budget;
+        let mut locks = CollectionLocks::default();
         let tracker = match tracker {
             Some(tracker) => Some(tracker),
             None => Tracker::existing(root, false)?,
         };
-        let transaction = tracker
-            .as_ref()
-            .map(|tracker| tracker.conn.unchecked_transaction())
-            .transpose()?;
-        let mut remaining = RENAME_BUDGET;
-        let mut records_remaining = RENAME_BUDGET;
+        if let Some(tracker) = &tracker {
+            tracker.conn.busy_timeout(Duration::ZERO)?;
+        }
+        let mut transaction = None;
+        let mut remaining = rename_budget;
+        let mut records_remaining = rename_budget;
         for (namespace, paths) in ready {
             if remaining == 0
                 || records_remaining == 0
-                || (records_remaining < RENAME_BUDGET && Instant::now() >= deadline)
+                || (records_remaining < rename_budget && Instant::now() >= deadline)
             {
                 summary.pending = true;
                 break;
             }
+            if !locks.acquire(root, &profiles, &namespace, false, summary)? {
+                summary.advanced |= state.deferred.insert(namespace);
+                continue;
+            }
+            // Reserve the writer before rechecking usage when deleting rows.
+            if namespace.writes_usage_rows()
+                && transaction.is_none()
+                && let Some(tracker) = &tracker
+            {
+                match rusqlite::Transaction::new_unchecked(
+                    &tracker.conn,
+                    rusqlite::TransactionBehavior::Immediate,
+                ) {
+                    Ok(guard) => transaction = Some(guard),
+                    Err(error)
+                        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                    {
+                        summary.busy = true;
+                        summary.skipped.push(format!(
+                            "contexts and dependencies (usage database {} is busy)",
+                            directory.join(tracker::DATABASE).display()
+                        ));
+                        break;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            // A build may have added another profile since discovery. Do not
+            // forget a context unless every profile was included in retirement.
+            if matches!(namespace, Namespace::Context(_)) && profiles != self::profiles(root)? {
+                summary.skip_path(
+                    root,
+                    "build profiles changed during cleanup; retry after builds finish",
+                );
+                summary.pending = true;
+                break;
+            }
             records_remaining -= 1;
-            // A build may have enrolled a legacy context since discovery. Recheck
-            // while both new consumers and older Cargo builds are excluded.
+            // Recheck usage while consumers of this namespace are excluded.
             let Some(detail) =
                 namespace.detail(root, &profiles, now, current_ohm, tracker.as_ref())
             else {
+                if let Some((source, _)) = paths.first() {
+                    summary.skip_path(source, "usage or compiler metadata changed during cleanup");
+                }
+                summary.advanced |= state.deferred.insert(namespace);
                 continue;
             };
             let mut retired = false;
+            let mut partial = false;
+            let skipped_before = summary.skipped.len() + summary.errors.len();
             for (source, trash) in &paths {
-                if remaining == 0 || (remaining < RENAME_BUDGET && Instant::now() >= deadline) {
+                if remaining == 0 || (remaining < rename_budget && Instant::now() >= deadline) {
                     summary.pending = true;
+                    partial = true;
                     break;
                 }
-                if retire(root, source, trash, false)? {
+                if retire(root, source, trash, false, summary)
+                    .or_else(|error| summary.path_error(source, error))?
+                {
                     remaining -= 1;
                     retired = true;
+                    summary.advanced = true;
                 }
             }
-            if retired && summary.details.len() < 32 {
+            if retired && summary.details.len() < 32 && !summary.details.contains(&detail) {
                 summary.details.push(detail);
             }
             let completed = paths.iter().all(|(source, _)| safely_absent(root, source))
@@ -610,38 +789,44 @@ fn collect_with_lock_budget(
                     .iter()
                     .all(|(source, _)| safely_absent(root, source));
             if completed {
-                namespace.finish(&directory, tracker.as_ref())?;
-            } else if remaining == 0 {
-                summary.pending = true;
+                if namespace.finish(&directory, tracker.as_ref(), summary)? {
+                    summary.retired += 1;
+                } else {
+                    summary.advanced |= state.deferred.insert(namespace);
+                }
+            } else if !partial {
+                if summary.skipped.len() + summary.errors.len() == skipped_before {
+                    for (source, _) in &paths {
+                        if !safely_absent(root, source) {
+                            summary.skip_path(source, "path changed during cleanup");
+                        }
+                    }
+                }
+                summary.advanced |= state.deferred.insert(namespace);
             }
-            summary.retired += usize::from(completed);
         }
         if let Some(transaction) = transaction {
             transaction.commit()?;
         }
-        drop(guards);
-        drop(consumers);
     }
-    // Unlink only retired payloads, outside the build locks and in small batches.
-    if let Some(probe) = try_lock(&consumers_path, false)? {
-        drop(probe);
-        let mut remaining = DELETE_BUDGET;
-        for trash in trash_roots {
-            drain_trash(&trash, &mut remaining, &mut summary, false)?;
-        }
-        let mut metadata_summary = Summary::default();
-        drain_trash(
-            &root.join(METADATA_TRASH),
-            &mut remaining,
-            &mut metadata_summary,
-            false,
-        )?;
-        summary.deleted_entries += metadata_summary.deleted_entries;
-        summary.pending |= metadata_summary.pending;
-    } else {
-        summary.busy = true;
+    // Retired paths are unreachable by consumers. Drain them even if a build
+    // starts or another context remains in use.
+    let mut remaining = DELETE_BUDGET;
+    for trash in trash_roots {
+        drain_trash(&trash, &mut remaining, summary, false)?;
     }
-    Ok(summary)
+    let mut metadata_summary = Summary::default();
+    drain_trash(
+        &root.join(METADATA_TRASH),
+        &mut remaining,
+        &mut metadata_summary,
+        false,
+    )?;
+    summary.deleted_entries += metadata_summary.deleted_entries;
+    summary.pending |= metadata_summary.pending;
+    summary.skipped.extend(metadata_summary.skipped);
+    summary.errors.extend(metadata_summary.errors);
+    Ok(())
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -649,6 +834,72 @@ enum Namespace {
     Context(String),
     LegacyWorkspace(String),
     Dependency { context: String, entry: PathBuf },
+    ThinLto { context: String, entry: PathBuf },
+    LegacyThinLto(String),
+}
+
+/// Discovers backend objects only during explicit GC, outside build locks.
+fn thinlto_entries(
+    root: &Path,
+    context: &str,
+    now: SystemTime,
+    limit: usize,
+    state: &CollectionState,
+    summary: &mut Summary,
+) -> CargoResult<Vec<Namespace>> {
+    let parent = Path::new(THINLTO).join(context);
+    let mut entries = Vec::new();
+    for namespace in directory_names(root, &root.join(&parent), summary)? {
+        if !thinlto_key(&namespace) {
+            continue;
+        }
+        let directory = parent.join(namespace);
+        let Some(children) = summary.payload_entries(&root.join(&directory))? else {
+            continue;
+        };
+        for entry in children {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let kind = entry.file_type()?;
+            if (kind.is_file() && name.strip_suffix(".cache").is_some_and(thinlto_key))
+                || (kind.is_dir() && name.starts_with("ohm-thinlto-"))
+            {
+                if !entry
+                    .metadata()
+                    .is_ok_and(|metadata| thinlto_expired(&metadata, now))
+                {
+                    continue;
+                }
+                let entry = Namespace::ThinLto {
+                    context: context.to_owned(),
+                    entry: directory.join(name),
+                };
+                if state.deferred.contains(&entry) {
+                    continue;
+                }
+                entries.push(entry);
+                if entries.len() == limit {
+                    return Ok(entries);
+                }
+            }
+        }
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+fn thinlto_key(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Rustc refreshes object mtimes on backend cache hits, including read-only reuse.
+fn thinlto_expired(metadata: &Metadata, now: SystemTime) -> bool {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|used| now.duration_since(used).ok())
+        .is_some_and(|idle| idle >= CONTEXT_MAX_IDLE)
 }
 
 /// Selects expired rows outside build locks and validates their artifact paths.
@@ -661,7 +912,7 @@ fn idle_dependencies(
 ) -> Option<Vec<Namespace>> {
     let tracker = tracker?;
     let state = tracker.context(context).ok()??;
-    if state.record.version != 1 || state.record.context != context {
+    if !state.record.supported() || state.record.context != context {
         return None;
     }
     let cutoff = tracker::timestamp(now.checked_sub(CONTEXT_MAX_IDLE)?).ok()?;
@@ -735,6 +986,23 @@ fn legacy_usage(root: &Path, context: &str) -> Option<Option<tracker::Timestamp>
 }
 
 impl Namespace {
+    fn writes_usage_rows(&self) -> bool {
+        matches!(self, Self::Context(_) | Self::Dependency { .. })
+    }
+
+    fn scoped_context(&self) -> Option<&str> {
+        match self {
+            Self::Context(context)
+            | Self::Dependency { context, .. }
+            | Self::ThinLto { context, .. }
+                if scoped_context_name(context) =>
+            {
+                Some(context)
+            }
+            _ => None,
+        }
+    }
+
     /// Missing legacy records permit eviction; malformed or newer records do not.
     fn detail(
         &self,
@@ -746,6 +1014,27 @@ impl Namespace {
     ) -> Option<String> {
         let directory = root.join(DIRECTORY);
         match self {
+            Self::ThinLto { context, entry } => {
+                // An unknown or malformed context never permits partial eviction.
+                let state = tracker?.context(context).ok()??;
+                if !state.record.supported() || state.record.context != *context {
+                    return None;
+                }
+                let path = root.join(entry);
+                if !plain_ancestors(root, &path).ok()? {
+                    return None;
+                }
+                let metadata = fs::symlink_metadata(path).ok()?;
+                if !metadata.is_file() && !metadata.is_dir() {
+                    return None;
+                }
+                thinlto_expired(&metadata, now).then(|| {
+                    format!("ThinLTO objects for context {context} (unused for at least 1 hour)")
+                })
+            }
+            Self::LegacyThinLto(id) => {
+                Some(format!("legacy ThinLTO context {id} (no usage records)"))
+            }
             Self::Dependency { context, entry } => {
                 let cutoff = tracker::timestamp(now.checked_sub(CONTEXT_MAX_IDLE)?).ok()?;
                 if legacy_usage(root, context)?.is_some_and(|used| used > cutoff) {
@@ -779,11 +1068,16 @@ impl Namespace {
                         .is_some_and(|cutoff| last_used.is_some_and(|used| used <= cutoff));
                     (state.record, expired)
                 } else {
-                    if legacy_context_name(id)
+                    if (legacy_context_name(id) || scoped_context_name(id))
                         && safely_absent(root, &path)
                         && safely_absent(root, &directory.join(LAST_USED).join(id))
                     {
-                        return Some(format!("legacy context {id} (no usage records)"));
+                        let kind = if scoped_context_name(id) {
+                            "untracked"
+                        } else {
+                            "legacy"
+                        };
+                        return Some(format!("{kind} context {id} (no usage records)"));
                     }
                     if !plain_ancestors(root, &path).ok()? {
                         return None;
@@ -793,7 +1087,7 @@ impl Namespace {
                         context_expired(&directory, id, now),
                     )
                 };
-                if record.version != 1 || record.context != *id {
+                if !record.supported() || record.context != *id {
                     return None;
                 }
                 let previous = record
@@ -825,6 +1119,15 @@ impl Namespace {
     }
 
     fn paths(&self, root: &Path, profiles: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+        match self {
+            Self::ThinLto { entry, .. } => {
+                return vec![(root.join(entry), root.join(TRASH))];
+            }
+            Self::LegacyThinLto(id) => {
+                return vec![(root.join(THINLTO).join(id), root.join(TRASH))];
+            }
+            _ => {}
+        }
         if let Self::Dependency { entry, .. } = self {
             // Validated entries have profile/build/registries/context/package/hash.
             let profile = root.join(entry.ancestors().nth(5).unwrap());
@@ -840,7 +1143,9 @@ impl Namespace {
                     profile.join("build/workspaces").join(id),
                     profile.join("incremental").join(id),
                 ],
-                Self::Dependency { .. } => unreachable!(),
+                Self::Dependency { .. } | Self::ThinLto { .. } | Self::LegacyThinLto(_) => {
+                    unreachable!()
+                }
             };
             paths.extend(
                 sources
@@ -849,6 +1154,7 @@ impl Namespace {
             );
         }
         if let Self::Context(id) = self {
+            paths.push((root.join(THINLTO).join(id), root.join(TRASH)));
             paths.push((
                 root.join(DIRECTORY).join("dependencies").join(id),
                 root.join(METADATA_TRASH),
@@ -869,30 +1175,38 @@ impl Namespace {
         paths
     }
 
-    fn finish(&self, directory: &Path, tracker: Option<&Tracker>) -> CargoResult<()> {
-        if let Some(tracker) = tracker {
-            match self {
-                Self::Context(id) => tracker.forget_context(id)?,
-                Self::Dependency { context, entry } => tracker.forget_dependency(context, entry)?,
-                Self::LegacyWorkspace(_) => {}
-            }
-        }
+    fn finish(
+        &self,
+        directory: &Path,
+        tracker: Option<&Tracker>,
+        summary: &mut Summary,
+    ) -> CargoResult<bool> {
         let paths = match self {
-            Self::Dependency { .. } => return Ok(()),
+            Self::Dependency { .. } | Self::ThinLto { .. } | Self::LegacyThinLto(_) => Vec::new(),
             Self::Context(id) => vec![
-                directory.join(LAST_USED).join(id),
                 directory.join("contexts").join(format!("{id}.json")),
+                directory.join(LAST_USED).join(id),
             ],
             Self::LegacyWorkspace(id) => {
                 vec![directory.join("workspaces").join(format!("{id}.json"))]
             }
         };
         for path in paths {
-            if plain_ancestors(directory, &path)? && regular(&path) {
-                fs::remove_file(path)?;
+            if plain_ancestors(directory, &path)?
+                && regular(&path)
+                && let Err(error) = fs::remove_file(&path)
+            {
+                return summary.path_error(&path, error.into());
             }
         }
-        Ok(())
+        if let Some(tracker) = tracker {
+            match self {
+                Self::Context(id) => tracker.forget_context(id)?,
+                Self::Dependency { context, entry } => tracker.forget_dependency(context, entry)?,
+                Self::LegacyWorkspace(_) | Self::ThinLto { .. } | Self::LegacyThinLto(_) => {}
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -909,6 +1223,7 @@ fn namespaces(
     root: &Path,
     profiles: &[PathBuf],
     tracker: Option<&Tracker>,
+    summary: &mut Summary,
 ) -> CargoResult<Vec<Namespace>> {
     let mut namespaces = HashSet::default();
     if let Some(tracker) = tracker {
@@ -937,8 +1252,8 @@ fn namespaces(
         }
     }
     for profile in profiles {
-        for id in directory_names(root, &profile.join("build/registries"))? {
-            if legacy_context_name(&id) {
+        for id in directory_names(root, &profile.join("build/registries"), summary)? {
+            if legacy_context_name(&id) || scoped_context_name(&id) {
                 namespaces.insert(Namespace::Context(id));
             }
         }
@@ -947,7 +1262,7 @@ fn namespaces(
                 profile.join("build/workspaces"),
                 profile.join("incremental"),
             ] {
-                for id in directory_names(root, &parent)? {
+                for id in directory_names(root, &parent, summary)? {
                     if namespace_hash(&id) {
                         namespaces.insert(Namespace::LegacyWorkspace(id));
                     }
@@ -955,9 +1270,16 @@ fn namespaces(
             }
         }
     }
+    for id in directory_names(root, &root.join(THINLTO), summary)? {
+        if legacy_context_name(&id) || scoped_context_name(&id) {
+            namespaces.insert(Namespace::Context(id));
+        } else if thinlto_key(&id) && !namespaces.contains(&Namespace::Context(id.clone())) {
+            namespaces.insert(Namespace::LegacyThinLto(id));
+        }
+    }
     if legacy_private_state(root, profiles) {
         for base in std::iter::once(root).chain(profiles.iter().filter_map(|p| p.parent())) {
-            for id in directory_names(root, &base.join("tmp"))? {
+            for id in directory_names(root, &base.join("tmp"), summary)? {
                 if namespace_hash(&id) {
                     namespaces.insert(Namespace::LegacyWorkspace(id));
                 }
@@ -982,10 +1304,13 @@ fn namespaces(
     Ok(namespaces)
 }
 
-fn directory_names(root: &Path, parent: &Path) -> CargoResult<Vec<String>> {
+fn directory_names(root: &Path, parent: &Path, summary: &mut Summary) -> CargoResult<Vec<String>> {
     let mut names = Vec::new();
-    if plain_ancestors(root, parent)? && plain_directory(parent) {
-        for entry in fs::read_dir(parent)? {
+    if plain_ancestors(root, parent)?
+        && plain_directory(parent)
+        && let Some(entries) = summary.payload_entries(parent)?
+    {
+        for entry in entries {
             let entry = entry?;
             if entry.file_type()?.is_dir()
                 && let Some(name) = entry.file_name().to_str()
@@ -1014,6 +1339,11 @@ fn legacy_context_name(name: &str) -> bool {
         )
 }
 
+/// The namespace and record version jointly keep old root-wide collectors away.
+pub(crate) fn scoped_context_name(name: &str) -> bool {
+    name.strip_prefix("v2-").is_some_and(legacy_context_name)
+}
+
 /// Absence behind a symlink is not proof that the owned payload was removed.
 fn safely_absent(root: &Path, path: &Path) -> bool {
     if !path.starts_with(root) {
@@ -1034,17 +1364,32 @@ fn safely_absent(root: &Path, path: &Path) -> bool {
     false
 }
 
-fn retire(root: &Path, source: &Path, trash: &Path, dry_run: bool) -> CargoResult<bool> {
-    if !plain_ancestors(root, source)? || absent(source) {
+fn retire(
+    root: &Path,
+    source: &Path,
+    trash: &Path,
+    dry_run: bool,
+    summary: &mut Summary,
+) -> CargoResult<bool> {
+    if safely_absent(root, source) {
+        return Ok(false);
+    }
+    if !plain_ancestors(root, source)? {
+        summary.skip_path(source, "parent is not a plain directory");
         return Ok(false);
     }
     let metadata = fs::symlink_metadata(source)?;
     if !metadata.is_dir() && !metadata.is_file() {
+        summary.skip_path(source, "not a regular file or directory");
         return Ok(false);
     }
     if filesystem_device(&metadata)
         != filesystem_device(&fs::symlink_metadata(trash.parent().unwrap())?)
     {
+        summary.skip_path(
+            source,
+            "on a different filesystem from the cleanup directory",
+        );
         return Ok(false);
     }
     if dry_run {
@@ -1058,9 +1403,14 @@ fn retire(root: &Path, source: &Path, trash: &Path, dry_run: bool) -> CargoResul
     // A separate mount fails rename. Never fall back to recursive source deletion.
     if let Err(error) = fs::rename(source, stage.path().join("payload")) {
         if error.kind() == io::ErrorKind::CrossesDevices {
+            summary.skip_path(
+                source,
+                "on a different filesystem from the cleanup directory",
+            );
             return Ok(false);
         }
-        return Err(error.into());
+        return Err(error)
+            .with_context(|| format!("failed to move {} into cleanup trash", source.display()));
     }
     let _ = stage.keep();
     Ok(true)
@@ -1075,40 +1425,19 @@ fn drain_trash(
     if !plain_directory(trash) {
         return Ok(());
     }
-    for entry in fs::read_dir(trash)? {
+    let Some(entries) = summary.payload_entries(trash)? else {
+        return Ok(());
+    };
+    let device = filesystem_device(&fs::symlink_metadata(trash)?);
+    for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
         let path = entry.path();
-        if read_regular(&path.join("owner")).as_deref() != Some(b"ohm-build-gc-v1\n") {
-            continue;
-        }
-        if fs::read_dir(&path)?.any(|child| {
-            !child.is_ok_and(|child| child.file_name() == "owner" || child.file_name() == "payload")
-        }) {
-            continue;
-        }
-        let payload = path.join("payload");
-        remove_bounded(
-            &payload,
-            filesystem_device(&fs::symlink_metadata(trash)?),
-            remaining,
-            summary,
-            dry_run,
-        )?;
-        if dry_run {
-            continue;
-        }
-        if absent(&payload) && *remaining >= 2 {
-            fs::remove_file(path.join("owner"))?;
-            fs::remove_dir(path)?;
-            *remaining -= 2;
-            summary.deleted_entries += 2;
-        } else {
-            summary.pending = true;
-        }
-        if *remaining < 2 {
+        drain_entry(&path, device, remaining, summary, dry_run)
+            .or_else(|error| summary.path_error(&path, error))?;
+        if !dry_run && *remaining < 2 {
             summary.pending = true;
             break;
         }
@@ -1116,43 +1445,97 @@ fn drain_trash(
     Ok(())
 }
 
-fn remove_bounded(
+/// A blocked entry in the trash must not prevent draining another retired path.
+fn drain_entry(
     path: &Path,
     device: u64,
     remaining: &mut usize,
     summary: &mut Summary,
     dry_run: bool,
 ) -> CargoResult<()> {
-    if *remaining == 0 || absent(path) {
+    let owner = path.join("owner");
+    match fs::symlink_metadata(&owner) {
+        Ok(metadata) if !metadata.is_file() => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    if fs::read(&owner)? != b"ohm-build-gc-v1\n" {
         return Ok(());
+    }
+    if fs::read_dir(path)?.any(|child| {
+        !child.is_ok_and(|child| child.file_name() == "owner" || child.file_name() == "payload")
+    }) {
+        return Ok(());
+    }
+    let payload = path.join("payload");
+    remove_bounded(&payload, device, remaining, summary, dry_run)?;
+    if !dry_run && absent(&payload) && *remaining >= 2 {
+        fs::remove_file(owner)?;
+        fs::remove_dir(path)?;
+        *remaining -= 2;
+        summary.deleted_entries += 2;
+    }
+    Ok(())
+}
+
+/// Visits siblings after a skipped subtree, but never removes its ancestors.
+fn remove_bounded(
+    path: &Path,
+    device: u64,
+    remaining: &mut usize,
+    summary: &mut Summary,
+    dry_run: bool,
+) -> CargoResult<bool> {
+    remove_entry(path, device, remaining, summary, dry_run)
+        .or_else(|error| summary.path_error(path, error))
+}
+
+fn remove_entry(
+    path: &Path,
+    device: u64,
+    remaining: &mut usize,
+    summary: &mut Summary,
+    dry_run: bool,
+) -> CargoResult<bool> {
+    if absent(path) {
+        return Ok(true);
+    }
+    if *remaining == 0 {
+        return Ok(false);
     }
     let metadata = fs::symlink_metadata(path)?;
     if filesystem_device(&metadata) != device {
-        return Ok(());
+        summary.skip_path(path, "on a different filesystem; left untouched");
+        return Ok(false);
     }
     if metadata.is_dir() {
-        for child in fs::read_dir(path)? {
+        let mut complete = true;
+        for child in
+            fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))?
+        {
             if *remaining == 0 {
-                return Ok(());
+                return Ok(false);
             }
-            remove_bounded(&child?.path(), device, remaining, summary, dry_run)?;
+            complete &= remove_bounded(&child?.path(), device, remaining, summary, dry_run)?;
         }
-        if *remaining == 0 {
-            return Ok(());
+        if *remaining == 0 || !complete {
+            return Ok(false);
         }
         if !dry_run && let Err(error) = fs::remove_dir(path) {
             if error.kind() == io::ErrorKind::DirectoryNotEmpty {
-                return Ok(());
+                summary.skip_path(path, "directory contents changed during cleanup");
+                return Ok(false);
             }
-            return Err(error.into());
+            return Err(error).with_context(|| format!("failed to remove {}", path.display()));
         }
     } else if !dry_run {
-        fs::remove_file(path)?;
+        fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
     }
     *remaining -= 1;
     summary.deleted_entries += 1;
     summary.counts.record(&metadata);
-    Ok(())
+    Ok(true)
 }
 
 fn profiles(root: &Path) -> CargoResult<Vec<PathBuf>> {
@@ -1184,7 +1567,7 @@ fn profiles(root: &Path) -> CargoResult<Vec<PathBuf>> {
 
 /// GC guards end at their lexical scope, even if another thread forked while held.
 /// Consumer leases deliberately have different semantics and remain held by children.
-struct CollectorLock(File);
+pub(crate) struct CollectorLock(File);
 
 impl Drop for CollectorLock {
     fn drop(&mut self) {
@@ -1194,7 +1577,7 @@ impl Drop for CollectorLock {
     }
 }
 
-fn try_lock(path: &Path, create: bool) -> CargoResult<Option<CollectorLock>> {
+pub(crate) fn try_lock(path: &Path, create: bool) -> CargoResult<Option<CollectorLock>> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(create);
     #[cfg(unix)]
@@ -1309,7 +1692,35 @@ mod tests {
         now: SystemTime,
         current_ohm: Option<&str>,
     ) -> CargoResult<Summary> {
-        collect_with_lock_budget(root, dry_run, now, Duration::from_secs(60), current_ohm)
+        collect_with_lock_budget(
+            root,
+            dry_run,
+            now,
+            Duration::from_secs(60),
+            current_ohm,
+            &mut CollectionState::default(),
+        )
+    }
+
+    fn collect_with_lock_budget(
+        root: &Path,
+        dry_run: bool,
+        now: SystemTime,
+        lock_budget: Duration,
+        current_ohm: Option<&str>,
+        state: &mut CollectionState,
+    ) -> CargoResult<Summary> {
+        let mut summary = Summary::default();
+        super::collect_with_lock_budget(
+            root,
+            dry_run,
+            now,
+            lock_budget,
+            current_ohm,
+            state,
+            &mut summary,
+        )?;
+        Ok(summary)
     }
 
     struct Cache {
@@ -1345,9 +1756,13 @@ mod tests {
         }
 
         fn enroll(&self) -> CargoResult<()> {
+            self.enroll_context("abcdef")
+        }
+
+        fn enroll_context(&self, context: &str) -> CargoResult<()> {
             record_context(
                 &self.root,
-                "abcdef",
+                context,
                 self.identity(&self.compiler)?,
                 self.identity(&self.driver)?,
             )
@@ -1403,6 +1818,295 @@ mod tests {
             fs::write(path.join("artifact"), b"cached")?;
             Ok(path)
         }
+
+        fn thinlto(&self, context: &str, key: usize, used: SystemTime) -> CargoResult<PathBuf> {
+            let directory = self.root.join(THINLTO).join(context).join("0".repeat(32));
+            fs::create_dir_all(&directory)?;
+            let path = directory.join(format!("{key:032x}.cache"));
+            fs::write(&path, b"backend")?;
+            File::open(&path)?.set_modified(used)?;
+            Ok(path)
+        }
+    }
+
+    #[test]
+    fn busy_context_preserves_its_artifacts_without_blocking_other_contexts_or_trash()
+    -> CargoResult<()> {
+        for recorded in [true, false] {
+            let cache = Cache::new()?;
+            let busy = "v2-0000000000000001";
+            let idle = "v2-0000000000000002";
+            for context in [busy, idle] {
+                if recorded {
+                    cache.enroll_context(context)?;
+                    cache.age_context(context, SystemTime::UNIX_EPOCH)?;
+                }
+                cache.artifact(&format!("build/registries/{context}"))?;
+                cache.thinlto(context, 0, SystemTime::UNIX_EPOCH)?;
+            }
+            let lease = crate::workspace::build_cache_gc_lease::ConsumerLease::acquire_context(
+                &cache.root,
+                busy,
+            )?;
+            let retired = cache.artifact("retired")?;
+            assert!(retire(
+                &cache.root,
+                &retired,
+                &cache.profile.join(TRASH),
+                false,
+                &mut Summary::default(),
+            )?);
+            for dry_run in [true, false] {
+                let summary = collect(&cache.root, dry_run, None)?;
+                assert_eq!(summary.counts.files, 3);
+                assert_eq!(summary.counts.bytes, 19);
+                assert_eq!(summary.skipped, [format!("context {busy} (in use)")]);
+                assert!(cache.profile.join("build/registries").join(busy).is_dir());
+                assert!(cache.root.join(THINLTO).join(busy).is_dir());
+                assert_eq!(
+                    cache.profile.join("build/registries").join(idle).exists(),
+                    dry_run
+                );
+            }
+            drop(lease);
+            assert_eq!(collect(&cache.root, false, None)?.counts.files, 2);
+            assert!(cache.tracker()?.contexts()?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_locks_only_block_legacy_namespaces() -> CargoResult<()> {
+        let cache = Cache::new()?;
+        let context = "v2-0123456789abcdef";
+        cache.enroll()?;
+        cache.enroll_context(context)?;
+        cache.age_context("abcdef", SystemTime::UNIX_EPOCH)?;
+        cache.age_context(context, SystemTime::UNIX_EPOCH)?;
+        let legacy = cache.artifact("build/registries/abcdef")?;
+        let scoped = cache.artifact(&format!("build/registries/{context}"))?;
+        let consumer = crate::workspace::build_cache_gc_lease::ConsumerLease::acquire(&cache.root)?;
+        let profile = File::open(cache.profile.join(".cargo-build-lock"))?;
+        crate::util::flock::lock_shared(&profile)?;
+        fs::create_dir(cache.root.join(THINLTO))?;
+        let pruner = File::create(cache.root.join(THINLTO).join(".prune-lock"))?;
+        crate::util::flock::lock_exclusive(&pruner)?;
+        for dry_run in [true, false] {
+            let summary = collect(&cache.root, dry_run, None)?;
+            assert_eq!(summary.counts.files, 1);
+            assert!(summary.busy);
+            assert!(legacy.exists());
+            assert_eq!(scoped.exists(), dry_run);
+        }
+        drop((consumer, profile, pruner));
+        assert_eq!(collect(&cache.root, false, None)?.counts.files, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn busy_usage_writer_only_postpones_context_and_dependency_rows() -> CargoResult<()> {
+        let cache = Cache::new()?;
+        let context = "v2-0123456789abcdef";
+        cache.enroll_context(context)?;
+        cache.age_context(context, SystemTime::UNIX_EPOCH)?;
+        let artifact = cache.artifact(&format!("build/registries/{context}"))?;
+        cache.enroll()?;
+        let entry = "debug/build/registries/abcdef/dep/1111111111111111";
+        let dependency = cache.artifact(entry.strip_prefix("debug/").unwrap())?;
+        dependency_use(&cache, &[entry], SystemTime::UNIX_EPOCH)?;
+        let file_only = [
+            cache.artifact("build/workspaces/0123456789abcdef")?,
+            cache.thinlto("abcdef", 0, SystemTime::UNIX_EPOCH)?,
+            cache.thinlto(&"d".repeat(32), 0, SystemTime::UNIX_EPOCH)?,
+        ];
+        let tracker = cache.tracker()?;
+        tracker.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let summary = collect(&cache.root, false, None)?;
+        assert!(summary.busy);
+        assert_eq!(summary.retired, file_only.len());
+        assert!(file_only.iter().all(|path| !path.exists()));
+        assert!(artifact.exists());
+        assert!(dependency.exists());
+        tracker.conn.execute_batch("ROLLBACK")?;
+        assert_eq!(collect(&cache.root, false, None)?.retired, 2);
+        assert!(!artifact.exists());
+        assert!(!dependency.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn thinlto_uses_object_activity_within_a_live_context() -> CargoResult<()> {
+        let cache = Cache::new()?;
+        cache.enroll()?;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        cache.age_context("abcdef", now)?;
+        let cold = cache.thinlto("abcdef", 0, now - CONTEXT_MAX_IDLE)?;
+        let hot = cache.thinlto("abcdef", 1, now - CONTEXT_MAX_IDLE + Duration::from_secs(1))?;
+        let refreshed = cache.thinlto("abcdef", 2, now - CONTEXT_MAX_IDLE)?;
+        let staging = cold.parent().unwrap().join("ohm-thinlto-abandoned");
+        fs::create_dir(&staging)?;
+        fs::write(staging.join("entry"), b"unfinished")?;
+        File::open(&staging)?.set_modified(now - CONTEXT_MAX_IDLE)?;
+        let unrelated = cold.parent().unwrap().join("keep.txt");
+        fs::write(&unrelated, b"unrecognized")?;
+
+        let preview = collect_at(&cache.root, true, now, None)?;
+        assert_eq!(preview.counts.files, 3);
+        assert_eq!(preview.counts.bytes, 24);
+        assert_eq!(
+            preview.details.len(),
+            1,
+            "objects share a concise context summary"
+        );
+        assert!(!cache.root.join(THINLTO).join(".prune-lock").exists());
+        assert!(cold.exists());
+        assert!(staging.exists());
+        // A compiler hit after discovery must be rechecked before retirement.
+        File::open(&refreshed)?.set_modified(now)?;
+        let lease = crate::workspace::build_cache_gc_lease::ConsumerLease::acquire(&cache.root)?;
+        assert!(collect_at(&cache.root, false, now, None)?.busy);
+        drop(lease);
+        let collected = collect_at(&cache.root, false, now, None)?;
+        assert_eq!(collected.counts.files, 2);
+        assert_eq!(collected.counts.bytes, 17);
+        assert!(!cold.exists());
+        assert!(!staging.exists());
+        assert!(hot.exists());
+        assert!(refreshed.exists());
+        assert!(unrelated.exists());
+        assert!(cache.tracker()?.context("abcdef")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn thinlto_retirement_is_bounded_and_resumable() -> CargoResult<()> {
+        let cache = Cache::new()?;
+        cache.enroll()?;
+        let now = SystemTime::now();
+        cache.age_context("abcdef", now)?;
+        for key in 0..DELETE_BUDGET + 3 {
+            cache.thinlto(
+                "abcdef",
+                key,
+                now - CONTEXT_MAX_IDLE - Duration::from_secs(1),
+            )?;
+        }
+        // Blocked objects must not fill discovery's limit on every later pass.
+        let mut deferred = CollectionState::default();
+        deferred.deferred.extend(thinlto_entries(
+            &cache.root,
+            "abcdef",
+            now,
+            DELETE_BUDGET + 1,
+            &CollectionState::default(),
+            &mut Summary::default(),
+        )?);
+        assert_eq!(
+            thinlto_entries(
+                &cache.root,
+                "abcdef",
+                now,
+                DELETE_BUDGET + 1,
+                &deferred,
+                &mut Summary::default()
+            )?
+            .len(),
+            2
+        );
+        let preview = collect_at(&cache.root, true, now, None)?;
+        let limited = collect_with_lock_budget(
+            &cache.root,
+            false,
+            now,
+            Duration::ZERO,
+            None,
+            &mut CollectionState::default(),
+        )?;
+        assert_eq!(limited.retired, 1);
+        assert!(limited.pending);
+        let first = collect_at(&cache.root, false, now, None)?;
+        assert_eq!(first.retired, DELETE_BUDGET);
+        assert!(first.pending);
+        let second = collect_at(&cache.root, false, now, None)?;
+        assert_eq!(second.retired, 2);
+        let mut counts = limited.counts;
+        counts.include(&first.counts);
+        counts.include(&second.counts);
+        let mut pending = second.pending;
+        while pending {
+            let next = collect_at(&cache.root, false, now, None)?;
+            assert_eq!(next.retired, 0);
+            assert!(next.deleted_entries > 0);
+            counts.include(&next.counts);
+            pending = next.pending;
+        }
+        assert_eq!(counts, preview.counts);
+        Ok(())
+    }
+
+    #[test]
+    fn thinlto_preserves_unknown_records_and_symlinked_objects() -> CargoResult<()> {
+        let cache = Cache::new()?;
+        cache.enroll()?;
+        let now = SystemTime::now();
+        let object = cache.thinlto("abcdef", 0, now - CONTEXT_MAX_IDLE - Duration::from_secs(1))?;
+        let mut record = cache.record("abcdef")?;
+        record.version = 2;
+        cache.set_record(&record)?;
+        assert_eq!(collect(&cache.root, false, None)?.retired, 0);
+        assert!(object.exists());
+        record.version = 1;
+        cache.set_record(&record)?;
+        fs::remove_file(&object)?;
+        symlink(&cache.compiler, &object)?;
+        assert_eq!(collect(&cache.root, false, None)?.retired, 0);
+        assert!(cache.compiler.exists());
+        // A tracked context with a future name shape is not untracked legacy data.
+        let future = "f".repeat(32);
+        record_context(
+            &cache.root,
+            &future,
+            cache.identity(&cache.compiler)?,
+            cache.identity(&cache.driver)?,
+        )?;
+        let mut record = cache.record(&future)?;
+        record.version = 2;
+        cache.set_record(&record)?;
+        let object = cache.thinlto(&future, 0, now - CONTEXT_MAX_IDLE - Duration::from_secs(1))?;
+        assert_eq!(collect(&cache.root, false, None)?.retired, 0);
+        assert!(object.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_thinlto_obeys_the_old_pruner_lock_and_preserves_unknown_paths() -> CargoResult<()> {
+        let cache = Cache::new()?;
+        fs::remove_dir_all(cache.root.join(DIRECTORY))?;
+        let legacy = cache.root.join(THINLTO).join("0".repeat(32));
+        fs::create_dir_all(&legacy)?;
+        fs::write(legacy.join("1".repeat(32) + ".cache"), b"legacy")?;
+        let unknown = cache.root.join(THINLTO).join("keep-me");
+        fs::create_dir(&unknown)?;
+        symlink(
+            &cache._temporary.path(),
+            cache.root.join(THINLTO).join("2".repeat(32)),
+        )?;
+        let preview = collect(&cache.root, true, None)?;
+        assert_eq!(preview.counts.files, 1);
+        assert_eq!(preview.counts.bytes, 6);
+        assert!(!cache.root.join(DIRECTORY).exists());
+        let lock_path = cache.root.join(THINLTO).join(".prune-lock");
+        assert!(!lock_path.exists());
+        let lock = try_lock(&lock_path, true)?.unwrap();
+        assert!(collect(&cache.root, true, None)?.busy);
+        assert!(collect(&cache.root, false, None)?.busy);
+        assert!(legacy.exists());
+        drop(lock);
+        assert_eq!(collect(&cache.root, false, None)?.counts, preview.counts);
+        assert!(!legacy.exists());
+        assert!(unknown.exists());
+        assert!(cache.compiler.exists());
+        Ok(())
     }
 
     #[test]
@@ -1822,6 +2526,8 @@ mod tests {
 
     #[test]
     fn file_based_contexts_remain_collectable_without_creating_a_database() -> CargoResult<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let cache = Cache::new()?;
         cache.enroll()?;
         let record = cache.record("abcdef")?;
@@ -1840,6 +2546,34 @@ mod tests {
         let artifact = cache.artifact("build/registries/abcdef")?;
         assert_eq!(collect(&cache.root, true, None)?.retired, 1);
         assert!(artifact.is_dir());
+        let contexts = directory.join("contexts");
+        fs::set_permissions(&contexts, fs::Permissions::from_mode(0o555))?;
+        if tempfile::NamedTempFile::new_in(&contexts).is_err() {
+            let mut state = CollectionState::default();
+            let failed = collect_with_lock_budget(
+                &cache.root,
+                false,
+                SystemTime::now(),
+                Duration::from_secs(60),
+                None,
+                &mut state,
+            )?;
+            let record = contexts.join("abcdef.json");
+            assert_eq!(failed.counts.files, 1);
+            assert_eq!(failed.retired, 0);
+            assert!(failed.errors.iter().any(|error| {
+                error.starts_with(&format!("{} (Permission denied", record.display()))
+            }));
+            assert!(
+                state
+                    .deferred
+                    .contains(&Namespace::Context("abcdef".into()))
+            );
+            assert!(record.is_file());
+            assert!(directory.join("last-used/abcdef").is_file());
+            assert!(!artifact.exists());
+        }
+        fs::set_permissions(&contexts, fs::Permissions::from_mode(0o755))?;
         assert_eq!(collect(&cache.root, false, None)?.retired, 1);
         assert!(!artifact.exists());
         assert!(!directory.join("contexts/abcdef.json").exists());
@@ -1967,7 +2701,10 @@ mod tests {
             .write(true)
             .open(cache.profile.join(".cargo-build-lock"))?;
         crate::util::flock::lock_shared(&profile)?;
-        assert!(collect(&cache.root, false, None)?.busy);
+        assert_eq!(
+            collect(&cache.root, false, None)?.blocking_locks,
+            BTreeSet::from([cache.profile.join(".cargo-build-lock")])
+        );
         assert!(artifact.exists());
         crate::util::flock::unlock(&profile)?;
         drop(profile);
@@ -2026,12 +2763,26 @@ mod tests {
         File::create(release.join(".cargo-build-lock"))?;
         fs::write(release.join("build/registries/abcdef/artifact"), b"cached")?;
         fs::remove_file(&cache.driver)?;
-        let first =
-            collect_with_lock_budget(&cache.root, false, SystemTime::now(), Duration::ZERO, None)?;
+        let mut state = CollectionState::default();
+        let first = collect_with_lock_budget(
+            &cache.root,
+            false,
+            SystemTime::now(),
+            Duration::ZERO,
+            None,
+            &mut state,
+        )?;
         assert!(first.pending);
+        assert!(first.advanced);
         assert_eq!(first.retired, 0);
-        let second =
-            collect_with_lock_budget(&cache.root, false, SystemTime::now(), Duration::ZERO, None)?;
+        let second = collect_with_lock_budget(
+            &cache.root,
+            false,
+            SystemTime::now(),
+            Duration::ZERO,
+            None,
+            &mut state,
+        )?;
         assert_eq!(second.retired, 1);
         assert!(cache.tracker()?.context("abcdef")?.is_none());
         Ok(())
@@ -2075,6 +2826,13 @@ mod tests {
         assert!(payload.join("artifact").exists());
         assert_eq!(remaining, DELETE_BUDGET);
         assert_eq!(summary.deleted_entries, 0);
+        assert_eq!(
+            summary.skipped,
+            [format!(
+                "{} (on a different filesystem; left untouched)",
+                payload.display()
+            )]
+        );
         remove_bounded(&payload, wrong_device, &mut remaining, &mut summary, true)?;
         assert_eq!(summary.counts, FileCounts::default());
         Ok(())
@@ -2168,6 +2926,7 @@ mod tests {
             cache.set_record(&record)?;
             drop(ContextUse::new(cache.tracker()?, id, Some(Vec::new()))?);
             cache.artifact(&format!("build/registries/{id}"))?;
+            cache.thinlto(id, 0, SystemTime::now())?;
         }
         assert_eq!(collect(&cache.root, true, None)?.retired, 0);
         let current = Some("ohm-1.99.0-2");
@@ -2185,9 +2944,11 @@ mod tests {
         assert_eq!(collect(&cache.root, false, current)?.counts, preview.counts);
         for id in ["old-rust", "old-ohm"] {
             assert!(!cache.profile.join("build/registries").join(id).exists());
+            assert!(!cache.root.join(THINLTO).join(id).exists());
         }
         for id in ["current", "newer", "unknown"] {
             assert!(cache.profile.join("build/registries").join(id).exists());
+            assert!(cache.root.join(THINLTO).join(id).exists());
         }
         assert!(cache.compiler.exists());
         assert!(cache.driver.exists());
@@ -2271,7 +3032,7 @@ mod tests {
             inner.identity(&inner.compiler)?,
             inner.identity(&inner.driver)?,
         )?;
-        drop(ContextUse::new(inner.tracker()?, id, Some(Vec::new()))?);
+        inner.age_context(id, SystemTime::UNIX_EPOCH)?;
         inner.artifact(&format!("build/registries/{id}"))?;
         let nested = outer.root.join("nested");
         fs::rename(&inner.root, &nested)?;
@@ -2280,9 +3041,9 @@ mod tests {
         assert_eq!(collect(&outer.root, false, None)?.counts.files, 0);
         assert!(collect(&nested, false, None)?.busy);
         drop(lease);
-        assert_eq!(collect(&nested, false, None)?.retired, 0);
+        assert_eq!(collect(&nested, false, None)?.retired, 1);
         assert!(
-            nested
+            !nested
                 .join("debug/build/registries")
                 .join(id)
                 .join("artifact")
@@ -2315,12 +3076,22 @@ mod tests {
         fs::create_dir(cache.profile.join("build"))?;
         symlink(&outside, cache.profile.join("build/registries"))?;
         fs::create_dir(outside.join("abcdef"))?;
+        let mut summary = Summary::default();
+        let source = cache.profile.join("build/registries/abcdef");
         assert!(!retire(
             &cache.root,
-            &cache.profile.join("build/registries/abcdef"),
+            &source,
             &cache.profile.join(TRASH),
-            false
+            false,
+            &mut summary,
         )?);
+        assert_eq!(
+            summary.skipped,
+            [format!(
+                "{} (parent is not a plain directory)",
+                source.display()
+            )]
+        );
         assert!(outside.join("abcdef").exists());
         fs::rename(cache.root.join(DIRECTORY), cache.root.join("old-metadata"))?;
         symlink(&outside, cache.root.join(DIRECTORY))?;
