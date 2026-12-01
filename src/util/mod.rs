@@ -185,6 +185,24 @@ pub fn get_umask() -> u32 {
     }) as u32 // it is u16 on macos
 }
 
+/// Yields canonical temporary roots for fixtures with filesystem or path-format requirements.
+#[cfg(test)]
+pub(crate) fn test_temp_parents() -> impl Iterator<Item = PathBuf> {
+    let parents = std::iter::once(std::env::temp_dir());
+    #[cfg(unix)]
+    let parents = parents.chain(std::iter::once(PathBuf::from("/tmp")));
+    parents.filter_map(|parent| parent.canonicalize().ok())
+}
+
+/// Creates a directory for fixtures that encode an absolute path in a text record.
+#[cfg(test)]
+pub(crate) fn text_path_tempdir() -> tempfile::TempDir {
+    test_temp_parents()
+        .filter(|parent| parent.to_str().is_some_and(|p| !p.contains(['\n', '\r'])))
+        .find_map(|parent| tempfile::tempdir_in(parent).ok())
+        .expect("create a temporary directory with a single-line UTF-8 path")
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
