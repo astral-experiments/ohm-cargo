@@ -730,7 +730,27 @@ fn make_failed_scrape_diagnostic(
     )
 }
 
-const RELINK_CACHE_VERSION: u32 = 5;
+const RELINK_CACHE_VERSION: u32 = 6;
+
+/// Hashes the explicit extern paths that rustc resolves when writing an rlink.
+/// The recipe can outlive a symlink target even if its own bytes still match.
+fn relink_extern_paths_hash(command: &ProcessBuilder) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+
+    let mut hash = crate::util::StableHasher::new();
+    let cwd = command.get_cwd().unwrap_or(Path::new(""));
+    let opaque = may_have_compiler_flag(command.get_args(), |name, value, _| {
+        if name == "extern"
+            && let Some((_, path)) = value.split_once('=')
+        {
+            let path = cwd.join(path);
+            let resolved = crate::util::try_canonicalize(&path).unwrap_or(path);
+            (value, resolved).hash(&mut hash);
+        }
+        false
+    });
+    (!opaque).then(|| Hasher::finish(&hash))
+}
 
 #[derive(Hash, serde::Deserialize, serde::Serialize)]
 struct RelinkCacheFile {
@@ -748,6 +768,7 @@ struct RelinkCacheObject {
 #[derive(serde::Deserialize, serde::Serialize)]
 struct RelinkCacheManifest {
     version: u32,
+    extern_paths_hash: Option<u64>,
     rlink: RelinkCacheFile,
     executable: RelinkCacheObject,
     objects: Vec<RelinkCacheFile>,
@@ -757,7 +778,13 @@ struct RelinkCacheManifest {
 
 impl RelinkCacheManifest {
     fn input_checksum(&self) -> u64 {
-        crate::util::hash_u64((self.version, &self.rlink, &self.executable, &self.objects))
+        crate::util::hash_u64((
+            self.version,
+            self.extern_paths_hash,
+            &self.rlink,
+            &self.executable,
+            &self.objects,
+        ))
     }
 }
 
@@ -791,6 +818,7 @@ fn read_relink_manifest_slice(bytes: &[u8]) -> Option<CheckedRelinkManifest> {
         input_checksum: u64,
         proof_checksum: u64,
         version: u32,
+        extern_paths_hash: Option<u64>,
         rlink: File,
         executable: Object,
         objects: Vec<File>,
@@ -814,6 +842,7 @@ fn read_relink_manifest_slice(bytes: &[u8]) -> Option<CheckedRelinkManifest> {
                 proof_checksum: fields.proof_checksum,
                 manifest: RelinkCacheManifest {
                     version: fields.version,
+                    extern_paths_hash: fields.extern_paths_hash,
                     rlink: file(fields.rlink),
                     executable: RelinkCacheObject {
                         path: fields.executable.path,
@@ -862,6 +891,34 @@ struct RelinkCachePaths {
     objects: PathBuf,
 }
 
+/// Keeps the last executable's unpacked debug objects until rustc replaces it.
+struct PreviousDebugObjects<'a> {
+    cache: &'a RelinkCachePaths,
+    backup: tempfile::TempDir,
+    replaced: bool,
+}
+
+impl Drop for PreviousDebugObjects<'_> {
+    fn drop(&mut self) {
+        if self.replaced {
+            return;
+        }
+
+        let previous = self.backup.path().join("objects");
+        let restore = self
+            .cache
+            .clear_codegen_temps()
+            .and_then(|()| fs::rename(&previous, &self.cache.objects).map_err(Into::into));
+        if let Err(err) = restore {
+            self.backup.disable_cleanup(true);
+            tracing::warn!(
+                "could not restore debug objects from `{}`: {err}",
+                previous.display()
+            );
+        }
+    }
+}
+
 impl RelinkCachePaths {
     fn new(executable: PathBuf) -> Self {
         let rlink = executable.with_extension("rlink");
@@ -883,12 +940,14 @@ impl RelinkCachePaths {
         rustc.arg("-Z").arg(temps_dir);
     }
 
-    fn is_valid(&self) -> bool {
+    fn is_valid(&self, extern_paths_hash: Option<u64>) -> bool {
         let manifest = self.read_manifest();
         let Some(manifest) = manifest else {
             return false;
         };
         manifest.version == RELINK_CACHE_VERSION
+            && manifest.extern_paths_hash.is_some()
+            && manifest.extern_paths_hash == extern_paths_hash
             && manifest.rlink.path == self.rlink
             && manifest.executable.path == self.executable
             && self.has_object_directory()
@@ -900,6 +959,7 @@ impl RelinkCachePaths {
 
     fn initialize(
         &self,
+        extern_paths_hash: Option<u64>,
         unused_externs: Option<&std::collections::BTreeSet<InternedString>>,
     ) -> CargoResult<()> {
         let mut objects = Vec::new();
@@ -918,6 +978,7 @@ impl RelinkCachePaths {
         }
         let manifest = RelinkCacheManifest {
             version: RELINK_CACHE_VERSION,
+            extern_paths_hash,
             rlink: cached_file(self.rlink.clone())?,
             executable: cached_object(self.executable.clone())?,
             objects,
@@ -956,6 +1017,30 @@ impl RelinkCachePaths {
                 )
             })
             .collect())
+    }
+
+    /// Give rustc an empty directory without losing the last executable's split
+    /// debug info on failure. The old relink recipe must stay invalid either way.
+    fn begin_rebuild(
+        &self,
+        rustc: &ProcessBuilder,
+    ) -> CargoResult<Option<PreviousDebugObjects<'_>>> {
+        self.invalidate()?;
+        let unpacked = may_have_compiler_option(rustc.get_args(), |name, value, _| {
+            matches!(name, "split-debuginfo" | "split_debuginfo") && value == "unpacked"
+        });
+        if !unpacked || !self.has_object_directory() {
+            self.clear_codegen_temps()?;
+            return Ok(None);
+        }
+
+        let backup = tempfile::tempdir_in(self.objects.parent().unwrap())?;
+        fs::rename(&self.objects, backup.path().join("objects"))?;
+        Ok(Some(PreviousDebugObjects {
+            cache: self,
+            backup,
+            replaced: false,
+        }))
     }
 
     fn clear_codegen_temps(&self) -> CargoResult<()> {
@@ -1093,19 +1178,25 @@ fn object_matches(expected: &RelinkCacheObject) -> bool {
         .unwrap_or(false)
 }
 
-/// Finds an unused-self-library candidate that cannot be linked transitively.
-///
-/// Cargo permits development-dependency cycles, so a package library can still be
-/// linked through another dependency even when its direct `--extern` is unused.
 fn unused_integration_self_dependency(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> Option<(UnitIndex, InternedString)> {
+    if !unit.target.is_test() || unit.mode == CompileMode::Build {
+        return None;
+    }
+    implicit_library_dependency(build_runner, unit)
+}
+
+/// Excludes transitive uses of an implicit library, including dev-dependency cycles.
+fn implicit_library_dependency(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> Option<(UnitIndex, InternedString)> {
     let check = unit.mode == CompileMode::Check { test: true }
         && build_runner.bcx.gctx.cli_unstable().ohm_early_tests();
     if !build_runner.bcx.gctx.cli_unstable().ohm_defaults()
-        || (unit.mode != CompileMode::Test && !check)
-        || !unit.target.is_test()
+        || (!matches!(unit.mode, CompileMode::Build | CompileMode::Test) && !check)
         || build_runner.bcx.build_config.primary_unit_rustc.is_some()
         || matches!(unit.kind, CompileKind::Target(CompileTarget::Json { .. }))
         || build_runner.compilation.target_linker(unit.kind).is_some()
@@ -1242,13 +1333,13 @@ fn unused_integration_workspace_dependencies(
     unused_dependencies
 }
 
-/// Whether rustc can resolve Rust crates from a `-L` search directory.
-fn can_supply_rust_crates(path: &str) -> bool {
-    !path.starts_with("native=") && !path.starts_with("framework=")
-}
-
-/// Whether user-controlled compiler arguments can add untracked linker inputs.
-fn has_opaque_integration_linker_flags(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+/// Conservatively checks for an option in the user-supplied rustc arguments.
+/// Response files may supply any option. For `-C` and `-Z`, inspect the named suboption.
+fn may_set_rustc_option(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    matches: impl Fn(&str, &str) -> bool,
+) -> bool {
     let arguments = unit
         .profile
         .rustflags
@@ -1269,57 +1360,139 @@ fn has_opaque_integration_linker_flags(build_runner: &BuildRunner<'_, '_>, unit:
                 .map(String::as_str),
         );
     let mut arguments = arguments.peekable();
-
     while let Some(argument) = arguments.next() {
-        if argument.starts_with('@')
-            || argument == "-l"
-            || argument.starts_with("-l")
-            || argument == "-L"
-            || argument.starts_with("-L")
-            || argument == "--extern"
-            || argument.starts_with("--extern=")
-            || argument == "--library-path"
-            || argument.starts_with("--library-path=")
-        {
+        if argument.starts_with('@') {
             return true;
         }
-
-        let codegen_option = if argument == "-C" || argument == "--codegen" {
-            arguments.next()
+        let (name, value) = if let Some(long) = argument.strip_prefix("--") {
+            long.split_once('=').unwrap_or((long, ""))
+        } else if let Some(short) = argument.strip_prefix('-') {
+            // rustc accepts grouped short options such as `-gochosen`.
+            let Some(pair) = short
+                .trim_start_matches(['g', 'O', 'v'])
+                .split_at_checked(1)
+            else {
+                continue;
+            };
+            pair
         } else {
-            argument
-                .strip_prefix("-C")
-                .or_else(|| argument.strip_prefix("--codegen="))
+            continue;
         };
-        if codegen_option.is_some_and(|option| {
-            option.split_once('=').is_some_and(|(name, _)| {
-                matches!(
-                    name,
-                    "link-arg" | "link_arg" | "link-args" | "link_args" | "linker"
-                )
-            })
-        }) {
-            return true;
-        }
-
-        let unstable_option = if argument == "-Z" {
-            arguments.next()
+        let value = if value.is_empty() {
+            arguments.peek().copied().unwrap_or_default()
         } else {
-            argument.strip_prefix("-Z")
+            value
         };
-        if unstable_option.is_some_and(|option| {
-            option.split_once('=').is_some_and(|(name, _)| {
-                matches!(
-                    name,
-                    "pre-link-arg" | "pre_link_arg" | "pre-link-args" | "pre_link_args"
-                )
-            })
-        }) {
+        let (name, value) = if matches!(name, "C" | "codegen" | "Z") {
+            value.split_once('=').unwrap_or((value, ""))
+        } else {
+            (name, value)
+        };
+        if matches(name, value) {
             return true;
         }
     }
-
     false
+}
+
+/// Visits possible options, including `-C` and `-Z` suboptions. Returns true on a
+/// match or opaque input. The last callback argument is true when
+/// the token could be the value of a preceding option, such as a search path.
+fn may_have_compiler_option<'a, S: AsRef<OsStr> + ?Sized + 'a>(
+    arguments: impl Iterator<Item = &'a S>,
+    mut matches: impl FnMut(&str, &str, bool) -> bool,
+) -> bool {
+    may_have_compiler_flag(arguments, |name, value, possible_operand| {
+        let (name, value) = if matches!(name, "C" | "codegen" | "Z") {
+            value.split_once('=').unwrap_or((value, ""))
+        } else {
+            (name, value)
+        };
+        matches(name, value, possible_operand)
+    })
+}
+
+/// Scans rustc flags before splitting codegen and unstable options. Inspect
+/// every possible flag, including those in groups and those following a
+/// potential operand. Treat response files and non-UTF-8 flags as opaque.
+fn may_have_compiler_flag<'a, S: AsRef<OsStr> + ?Sized + 'a>(
+    arguments: impl Iterator<Item = &'a S>,
+    mut matches: impl FnMut(&str, &str, bool) -> bool,
+) -> bool {
+    let mut arguments = arguments.map(|arg| arg.as_ref().to_str()).peekable();
+    let mut may_take_value = false;
+    while let Some(argument) = arguments.next() {
+        let Some(argument) = argument else {
+            return true;
+        };
+        if argument.starts_with('@') {
+            return true;
+        }
+        let possible_operand = std::mem::take(&mut may_take_value);
+        let (name, value) = if let Some(long) = argument.strip_prefix("--") {
+            long.split_once('=').unwrap_or((long, ""))
+        } else if let Some(mut short) = argument.strip_prefix('-') {
+            // In `-vglstatic=number`, only `-l` takes a value.
+            while short.starts_with(['g', 'O', 'v']) {
+                let (flag, rest) = short.split_at(1);
+                if matches(flag, "", possible_operand) {
+                    return true;
+                }
+                short = rest;
+            }
+            let Some(pair) = short.split_at_checked(1) else {
+                continue;
+            };
+            pair
+        } else {
+            continue;
+        };
+        may_take_value = value.is_empty() && !argument.ends_with('=');
+        let value = if may_take_value {
+            arguments.peek().copied().flatten().unwrap_or_default()
+        } else {
+            value
+        };
+        if matches(name, value, possible_operand) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The relink cache expects both the executable and its rlink at Cargo's planned paths.
+fn has_custom_link_output(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    may_set_rustc_option(build_runner, unit, |name, value| match name {
+        "o" | "extra-filename" | "extra_filename" | "no-link" | "no_link" => true,
+        "emit" => value.split(',').any(|kind| kind.starts_with("link=")),
+        _ => false,
+    })
+}
+
+/// Whether rustc can resolve Rust crates from a `-L` search directory.
+fn can_supply_rust_crates(path: &str) -> bool {
+    !path.starts_with("native=") && !path.starts_with("framework=")
+}
+
+/// Whether user-controlled compiler arguments can add untracked linker inputs.
+fn has_opaque_integration_linker_flags(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    may_set_rustc_option(build_runner, unit, |name, _| {
+        matches!(
+            name,
+            "l" | "L"
+                | "extern"
+                | "library-path"
+                | "linker"
+                | "link-arg"
+                | "link_arg"
+                | "link-args"
+                | "link_args"
+                | "pre-link-arg"
+                | "pre_link_arg"
+                | "pre-link-args"
+                | "pre_link_args"
+        )
+    })
 }
 
 /// Dependency artifacts whose unchanged public metadata permits reusing consumer codegen.
@@ -1407,6 +1580,34 @@ fn rustc(
     let source_arg = path_args(build_runner.bcx.ws, unit).0;
     let relinkable_dependencies = relinkable_dependencies(build_runner, unit);
     let unused_integration_dependency = unused_integration_self_dependency(build_runner, unit);
+    #[cfg(all(
+        feature = "ohm-defaults",
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    ))]
+    let binary_dependency = (relink_cache.is_some()
+        && check_relink_inputs
+        && !force
+        && unit.kind == CompileKind::Host
+        && unit.mode == CompileMode::Build
+        && build_runner.bcx.ws.is_member_id(unit.pkg.package_id())
+        && !unit.pkg.has_custom_build()
+        && !build_runner.bcx.build_config.sbom
+        && !build_runner.bcx.build_config.future_incompat_report
+        && !build_runner.bcx.build_config.dry_run
+        && native_link_driver::declared_driver(build_runner, unit).is_some()
+        // Cargo appends the bundled linker's flags after the user's flags.
+        && build_runner.rustflags_for_cache_admission(unit).len() < unit.rustflags.len())
+    .then(|| implicit_library_dependency(build_runner, unit))
+    .flatten();
+    #[cfg(not(all(
+        feature = "ohm-defaults",
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    )))]
+    let binary_dependency = None;
     let record_dev_unused = ohm_deferred_dev_deps::supported(build_runner, unit);
     let dev_native_output_dirs = record_dev_unused
         .then(|| ohm_deferred_dev_deps::native_output_dirs(build_runner))
@@ -1769,29 +1970,37 @@ fn rustc(
             }
         }
 
-        let can_relink_dependencies = (reuse_codegen || recheck_rebuilt_dependencies)
-            && fingerprint.as_ref().is_some_and(|fingerprint| {
-                // An unused Rust library can leave this test's codegen valid even if its
-                // public API changed. Native inputs are resolved independently by the linker.
-                fingerprint::can_relink_due_to_early_cutoff(fingerprint, &relinkable_dependencies)
-                    || reuse_codegen
-                        && unused_integration_dependency.is_some_and(|(dependency, extern_name)| {
-                            fingerprint::can_relink_unused_integration_dependency(
-                                fingerprint,
-                                dependency,
-                            ) && relink_cache
-                                .as_ref()
-                                .is_some_and(|cache| cache.proves_unused_extern(extern_name))
-                        })
-            });
+        let can_relink_dependencies = fingerprint.as_ref().is_some_and(|fingerprint| {
+            if (reuse_codegen || recheck_rebuilt_dependencies)
+                && fingerprint::can_relink_due_to_early_cutoff(
+                    fingerprint,
+                    &relinkable_dependencies,
+                )
+            {
+                return true;
+            }
+            // Rustc can prove this particular dependency unused even when its
+            // public API changes. Native resolution still runs independently.
+            binary_dependency
+                .or(unused_integration_dependency.filter(|_| reuse_codegen))
+                .is_some_and(|(dependency, extern_name)| {
+                    fingerprint::can_relink_unused_dependency(fingerprint, dependency)
+                        && relink_cache
+                            .as_ref()
+                            .is_some_and(|cache| cache.proves_unused_extern(extern_name))
+                })
+        });
         let validation_started = Instant::now();
+        let extern_paths_hash = relink_cache
+            .as_ref()
+            .and_then(|_| relink_extern_paths_hash(&rustc));
         let use_cached_relink = early_test.is_none()
             && deferred_dev_names.is_empty()
             && can_relink_dependencies
             && !observes_foreign_span
             && relink_cache
                 .as_ref()
-                .is_some_and(RelinkCachePaths::is_valid)
+                .is_some_and(|cache| cache.is_valid(extern_paths_hash))
             && *compiler_inputs_are_fresh;
         if can_relink_dependencies {
             tracing::info!(
@@ -1799,12 +2008,12 @@ fn rustc(
                 validation_started.elapsed()
             );
         }
+        let mut previous_debug_objects = None;
         if use_cached_relink {
             tracing::info!("relink-only: reusing cached codegen for {unit_name}");
         } else {
             if let Some(cache) = &relink_cache {
-                cache.invalidate()?;
-                cache.clear_codegen_temps()?;
+                previous_debug_objects = cache.begin_rebuild(&rustc)?;
             }
             output_options.prepare_for_compiler();
         }
@@ -1950,6 +2159,12 @@ fn rustc(
             && fp.needs_native_link_driver()
         {
             native_link_driver::install_declared(&mut rustc, cache, &inputs);
+        } else if let (Some((_, name)), Some(cache)) = (binary_dependency, &relink_cache) {
+            native_link_driver::install_declared(
+                &mut rustc,
+                cache,
+                &("cc".into(), format!("unused:{name}")),
+            );
         }
         let link_only = if let Some(cache) = &relink_cache {
             let mut link_only = rustc.clone();
@@ -2244,6 +2459,10 @@ fn rustc(
             return Err(e);
         }
 
+        if let Some(mut previous) = previous_debug_objects {
+            previous.replaced = true;
+        }
+
         // Exec should never return with success *and* generate an error.
         debug_assert_eq!(output_options.errors_seen, 0);
 
@@ -2276,10 +2495,12 @@ fn rustc(
         }
 
         if let Some(cache) = &relink_cache {
-            let unused_externs = (unused_integration_dependency.is_some() || record_dev_unused)
+            let unused_externs = (unused_integration_dependency.is_some()
+                || binary_dependency.is_some()
+                || record_dev_unused)
                 .then(|| state.recorded_unused_externs())
                 .flatten();
-            cache.initialize(unused_externs.as_ref())?;
+            cache.initialize(extern_paths_hash, unused_externs.as_ref())?;
         }
 
         if rustc_dep_info_loc.exists() {
@@ -4894,6 +5115,7 @@ mod relink_cache_tests {
     fn manifest_json() -> CargoResult<Vec<u8>> {
         let manifest = RelinkCacheManifest {
             version: RELINK_CACHE_VERSION,
+            extern_paths_hash: Some(17),
             rlink: RelinkCacheFile {
                 path: PathBuf::from("quoted-\"-雪.rlink"),
                 blake3: "hash".to_owned(),
@@ -5119,6 +5341,38 @@ mod relink_cache_tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn retargeting_an_extern_invalidates_the_relink_manifest() -> CargoResult<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::util::text_path_tempdir();
+        let cache = RelinkCachePaths::new(dir.path().join("app"));
+        fs::create_dir(&cache.objects)?;
+        fs::write(cache.objects.join("a.o"), b"codegen")?;
+        fs::write(&cache.rlink, b"recipe")?;
+        fs::write(&cache.executable, b"exe")?;
+        fs::write(dir.path().join("old"), b"library")?;
+        fs::write(dir.path().join("new"), b"library")?;
+        let alias = dir.path().join("libdep.rlib");
+        for args in [
+            &["--extern", "dep=libdep.rlib"][..],
+            &["--extern=dep=libdep.rlib"],
+        ] {
+            symlink("old", &alias)?;
+            let mut rustc = ProcessBuilder::new("rustc");
+            rustc.cwd(dir.path()).args(args);
+            let hash = || relink_extern_paths_hash(&rustc);
+            cache.initialize(hash(), None)?;
+            assert!(cache.is_valid(hash()));
+            fs::remove_file(&alias)?;
+            symlink("new", &alias)?;
+            assert!(!cache.is_valid(hash()));
+            fs::remove_file(&alias)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn incomplete_object_list_invalidates_relink_manifest() -> CargoResult<()> {
         let dir = crate::util::text_path_tempdir();
         let cache = RelinkCachePaths::new(dir.path().join("app"));
@@ -5128,14 +5382,15 @@ mod relink_cache_tests {
         for name in ["a.o", "b.o"] {
             fs::write(cache.objects.join(name), b"codegen")?;
         }
-        cache.initialize(None)?;
-        assert!(cache.is_valid());
+        let hash = relink_extern_paths_hash(&ProcessBuilder::new("rustc"));
+        cache.initialize(hash, None)?;
+        assert!(cache.is_valid(hash));
 
         let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&cache.manifest)?)?;
         manifest["objects"].as_array_mut().unwrap().pop();
         fs::write(&cache.manifest, serde_json::to_vec(&manifest)?)?;
         fs::remove_file(cache.objects.join("b.o"))?;
-        assert!(!cache.is_valid());
+        assert!(!cache.is_valid(hash));
         Ok(())
     }
 
