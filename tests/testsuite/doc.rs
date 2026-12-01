@@ -162,9 +162,13 @@ fn check_dependencies_keep_one_type_across_a_documented_diamond() {
 
     let cargo = |command: &str| {
         let mut cargo = p.cargo(&format!(
-            "-Zohm-defaults=no -Zohm-reuse-built-deps {command}"
+            "-Zohm-defaults=no -Zohm-reuse-built-deps -Zohm-shared-stages {command}"
         ));
-        cargo.masquerade_as_nightly_cargo(&["ohm-defaults", "ohm-reuse-built-deps"]);
+        cargo.masquerade_as_nightly_cargo(&[
+            "ohm-defaults",
+            "ohm-reuse-built-deps",
+            "ohm-shared-stages",
+        ]);
         cargo
     };
     let output = cargo("doc --no-deps --message-format=json")
