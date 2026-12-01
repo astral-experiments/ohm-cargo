@@ -7844,6 +7844,18 @@ fn terminal_library_check_does_not_satisfy_a_metadata_consumer() {
     run("check --lib")
         .with_stderr_does_not_contain("[..]--crate-name foo [..]")
         .run();
+    let diagnostics = || run("check --lib --message-format=json -Zohm-terminal-checks=diagnostics");
+    // Reuse the plain check. The older rmeta on disk belongs to a different fingerprint.
+    diagnostics()
+        .with_stderr_does_not_contain("[..]--crate-name foo [..]")
+        .with_stdout_contains(r#"[..]"filenames":[][..]"fresh":true[..]"#)
+        .run();
+    p.change_file("src/lib.rs", "pub fn value() -> u32 { let unused = 0; 2 }");
+    diagnostics()
+        .with_stderr_contains(terminal)
+        .with_stdout_contains(r#"[..]"compiler-message"[..]"unused_variables"[..]"#)
+        .with_stdout_contains(r#"[..]"filenames":[][..]"fresh":false[..]"#)
+        .run();
     run("check")
         .with_stderr_does_not_contain(terminal)
         .with_stderr_contains("[..]--crate-type lib [..]--emit=dep-info,metadata[..]")
@@ -7993,6 +8005,49 @@ fn whole_crate_hash_hint_follows_binary_usage_and_current_graph() {
     p.change_file("src/lib.rs", "pub fn value() -> u8 { 5 }");
     build("-p app", false).run();
     p.process(p.bin("app")).with_stdout_contains("5").run();
+}
+
+#[cfg(feature = "ohm-defaults")]
+#[cargo_test]
+fn repeated_terminal_checks_use_whole_crate_hash_until_metadata_is_consumed() {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    if cargo_test_support::process(rustc)
+        .args(&[
+            "-Zohm-shared-stages",
+            "-Zohm-prefer-full-crate-hash",
+            "--print=sysroot",
+        ])
+        .exec_with_output()
+        .is_err()
+    {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "pub fn value() -> u8 { 1 }")
+        .file("src/main.rs", "fn main() { let _: u8 = foo::value(); }")
+        .build();
+    let check = |selection: &str| {
+        let mut cmd = p.cargo(&format!("-Zohm-defaults check -v {selection}"));
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("CARGO_INCREMENTAL", "1");
+        cmd
+    };
+    let hint = "[..]-Zohm-prefer-full-crate-hash[..]";
+    check("--lib").with_stderr_does_not_contain(hint).run();
+    p.change_file("src/lib.rs", "pub fn value() -> u8 { 2 }");
+    check("--lib").with_stderr_contains(hint).run();
+    // The binary consumes the metadata from the terminal check.
+    check("")
+        .with_stderr_does_not_contain("[..]--crate-type lib [..]")
+        .run();
+    p.change_file("src/lib.rs", "pub fn value() -> u8 { 3 }");
+    check("--lib").with_stderr_does_not_contain(hint).run();
+    p.change_file("src/lib.rs", "pub fn value() -> u64 { 4 }");
+    check("--lib").with_stderr_contains(hint).run();
+    check("")
+        .with_status(101)
+        .with_stderr_contains("[..]mismatched types[..]")
+        .run();
 }
 
 #[cfg(feature = "ohm-defaults")]
