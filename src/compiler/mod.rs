@@ -43,6 +43,7 @@ pub(crate) mod layout;
 mod links;
 mod locking;
 mod lto;
+mod ohm_early_tests;
 mod ohm_linker;
 mod ohm_thinlto_cache;
 mod output_depinfo;
@@ -817,8 +818,10 @@ fn unused_integration_self_dependency(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> Option<(UnitIndex, InternedString)> {
+    let check = unit.mode == CompileMode::Check { test: true }
+        && build_runner.bcx.gctx.cli_unstable().ohm_early_tests();
     if !build_runner.bcx.gctx.cli_unstable().ohm_defaults()
-        || unit.mode != CompileMode::Test
+        || (unit.mode != CompileMode::Test && !check)
         || !unit.target.is_test()
         || build_runner.bcx.build_config.primary_unit_rustc.is_some()
         || matches!(unit.kind, CompileKind::Target(CompileTarget::Json { .. }))
@@ -835,7 +838,8 @@ fn unused_integration_self_dependency(
     let dependencies = build_runner.unit_deps(unit);
     let mut self_dependencies = dependencies.iter().enumerate().filter(|(_, dependency)| {
         dependency.unit.pkg.package_id() == unit.pkg.package_id()
-            && dependency.unit.mode == CompileMode::Build
+            && (dependency.unit.mode == CompileMode::Build
+                || (check && dependency.unit.mode == CompileMode::Check { test: false }))
             && dependency.unit.target.is_lib()
             && !dependency.unit.artifact.is_true()
             && dependency.manifest_deps.0.is_none()
@@ -1094,6 +1098,26 @@ fn rustc(
     let workspace_integration_proof = unused_integration_dependency
         .and_then(|_| relink_cache.as_ref())
         .and_then(RelinkCachePaths::unused_extern_names);
+    let check_hint = unused_integration_dependency
+        .filter(|_| build_runner.bcx.gctx.cli_unstable().ohm_early_tests())
+        .map(|(_, name)| ohm_early_tests::CheckHint::new(build_runner, unit, name));
+    let early_test = ohm_early_tests::dependency(
+        build_runner,
+        unit,
+        workspace_integration_proof.as_ref(),
+        check_hint.as_ref(),
+    )
+    .map(|(dependency, name)| {
+        build_runner
+            .early_test_dependencies
+            .insert(unit.clone(), dependency.clone());
+        let completion = build_runner
+            .early_test_completions
+            .entry(dependency)
+            .or_default()
+            .clone();
+        (completion, name)
+    });
     let (mut unused_workspace_dependencies, workspace_build_scripts) = workspace_integration_proof
         .as_ref()
         .map(|unused_extern_names| {
@@ -1256,6 +1280,15 @@ fn rustc(
                     })
                 })
         });
+        let early_test = if let Some((completion, _)) = &early_test
+            && (unused_integration_dependency.is_none() || completion.is_finished())
+        {
+            // A test that starts after its library finished can compile against it normally.
+            completion.wait()?;
+            None
+        } else {
+            early_test
+        };
         if unused_integration_dependency.is_some() && !workspace_build_scripts.is_empty() {
             let script_outputs = build_script_outputs.lock().unwrap();
             unused_workspace_dependencies.retain(|dependency| {
@@ -1304,8 +1337,9 @@ fn rustc(
             let skip_unused_integration_dependency =
                 skip_unused_integration_dependency || skip_unused_workspace_dependencies;
 
-            if (can_skip_compilation && fingerprint::can_skip_due_to_early_cutoff(fp))
-                || skip_unused_integration_dependency
+            if early_test.is_none()
+                && ((can_skip_compilation && fingerprint::can_skip_due_to_early_cutoff(fp))
+                    || skip_unused_integration_dependency)
             {
                 let essential_outputs = outputs
                     .iter()
@@ -1363,7 +1397,8 @@ fn rustc(
             fingerprint::can_relink_due_to_early_cutoff(fingerprint, &relinkable_dependencies)
         });
         let validation_started = Instant::now();
-        let use_cached_relink = can_relink_dependencies
+        let use_cached_relink = early_test.is_none()
+            && can_relink_dependencies
             && relink_cache
                 .as_ref()
                 .is_some_and(RelinkCachePaths::is_valid);
@@ -1435,6 +1470,7 @@ fn rustc(
 
         if let (Some(fingerprint), Some(namespace)) =
             (fingerprint.as_ref(), worktree_seed_namespace.as_deref())
+            && early_test.is_none()
             && fingerprint::can_reuse_after_scripts(
                 fingerprint,
                 &pkg_root,
@@ -1557,6 +1593,11 @@ fn rustc(
             }
         }
 
+        if mode.is_check()
+            && let Some(hint) = &check_hint
+        {
+            hint.clear();
+        }
         state.running(&rustc);
         let timestamp = paths::set_invocation_time(&fingerprint_dir)?;
         if let Some(sbom) = sbom {
@@ -1574,8 +1615,76 @@ fn rustc(
             }
         }
 
-        let result = exec
-            .exec(
+        let mut accepted_early_test = false;
+        if let Some((completion, extern_name)) = &early_test {
+            let output = std::cell::RefCell::new(ohm_early_tests::Output::default());
+            let result = exec.exec(
+                &rustc,
+                package_id,
+                &target,
+                mode,
+                &mut |line| {
+                    output.borrow_mut().push(line, false);
+                    Ok(())
+                },
+                &mut |line| {
+                    if let Ok(timing) = serde_json::from_str::<SectionTiming>(line) {
+                        state.on_section_timing_emitted(timing);
+                    } else {
+                        output.borrow_mut().push(line, true);
+                    }
+                    Ok(())
+                },
+            );
+            // No diagnostics, relink manifest, or Cargo fingerprint from the
+            // provisional invocation is published before its producer succeeds.
+            let producer_result = completion.wait();
+            let output = output.into_inner();
+            accepted_early_test =
+                producer_result.is_ok() && result.is_ok() && output.proves_unused(*extern_name);
+            if accepted_early_test {
+                // The executable may have been linked before its producer. Mark
+                // the acceptance time so the next build does not mistake that
+                // ordering for a dependency changed after a successful build.
+                let accepted_at = filetime::FileTime::now();
+                for artifact in outputs
+                    .iter()
+                    .filter(|output| output.flavor == FileFlavor::Normal)
+                {
+                    filetime::set_file_mtime(&artifact.path, accepted_at)?;
+                }
+                tracing::info!(target: "cargo::compiler::ohm_early_tests", "accepted early {}", target.name());
+                for line in output.stdout {
+                    on_stdout_line(state, &line, package_id, &target)?;
+                }
+                for line in output.stderr {
+                    on_stderr_line(
+                        state,
+                        &line,
+                        package_id,
+                        &manifest,
+                        &target,
+                        &mut output_options,
+                    )?;
+                }
+            } else {
+                if let Some(cache) = &relink_cache {
+                    cache.clear_codegen_temps()?;
+                }
+                for output in outputs.iter() {
+                    if output.path.exists() {
+                        paths::remove_file(&output.path)?;
+                    }
+                }
+                producer_result?;
+                tracing::info!(target: "cargo::compiler::ohm_early_tests", "retrying {} after dependency completion", target.name());
+            }
+        }
+
+        let result = if accepted_early_test {
+            Ok(())
+        } else {
+            exec.exec(
                 &rustc,
                 package_id,
                 &target,
@@ -1592,32 +1701,33 @@ fn rustc(
                     )
                 },
             )
-            .map_err(|e| {
-                if output_options.errors_seen == 0 {
-                    // If we didn't expect an error, do not require --verbose to fail.
-                    // This is intended to debug
-                    // https://github.com/rust-lang/crater/issues/733, where we are seeing
-                    // Cargo exit unsuccessfully while seeming to not show any errors.
-                    e
-                } else {
-                    verbose_if_simple_exit_code(e)
-                }
-            })
-            .with_context(|| {
-                // adapted from rustc_errors/src/lib.rs
-                let warnings = match output_options.warnings_seen {
-                    0 => String::new(),
-                    1 => "; 1 warning emitted".to_string(),
-                    count => format!("; {} warnings emitted", count),
-                };
-                let errors = match output_options.errors_seen {
-                    0 => String::new(),
-                    1 => " due to 1 previous error".to_string(),
-                    count => format!(" due to {} previous errors", count),
-                };
-                let name = descriptive_pkg_name(&name, &target, &mode);
-                format!("could not compile {name}{errors}{warnings}")
-            });
+        }
+        .map_err(|e| {
+            if output_options.errors_seen == 0 {
+                // If we didn't expect an error, do not require --verbose to fail.
+                // This is intended to debug
+                // https://github.com/rust-lang/crater/issues/733, where we are seeing
+                // Cargo exit unsuccessfully while seeming to not show any errors.
+                e
+            } else {
+                verbose_if_simple_exit_code(e)
+            }
+        })
+        .with_context(|| {
+            // adapted from rustc_errors/src/lib.rs
+            let warnings = match output_options.warnings_seen {
+                0 => String::new(),
+                1 => "; 1 warning emitted".to_string(),
+                count => format!("; {} warnings emitted", count),
+            };
+            let errors = match output_options.errors_seen {
+                0 => String::new(),
+                1 => " due to 1 previous error".to_string(),
+                count => format!(" due to {} previous errors", count),
+            };
+            let name = descriptive_pkg_name(&name, &target, &mode);
+            format!("could not compile {name}{errors}{warnings}")
+        });
 
         if let Err(e) = result {
             if let Some(diagnostic) = failed_scrape_diagnostic {
@@ -1629,6 +1739,14 @@ fn rustc(
 
         // Exec should never return with success *and* generate an error.
         debug_assert_eq!(output_options.errors_seen, 0);
+
+        if let Some(hint) = &check_hint {
+            if mode.is_check() {
+                hint.record(state.recorded_unused_externs().as_ref());
+            } else {
+                hint.clear();
+            }
+        }
 
         if let Some((path, provenance)) = &message_provenance {
             let mut provenance = provenance.clone();
