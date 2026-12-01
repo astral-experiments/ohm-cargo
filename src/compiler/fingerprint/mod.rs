@@ -595,11 +595,7 @@ fn restored_metadata_mtime(
         .deps
         .iter()
         .try_fold(previous_mtime, |minimum_mtime, dependency| {
-            previous_output_mtime(
-                dependency.fingerprint.outputs.iter(),
-                dependency.only_requires_rmeta,
-            )
-            .map(|dependency_mtime| {
+            dependency.previous_output_mtime().map(|dependency_mtime| {
                 if other_output_mtime.is_some_and(|mtime| mtime >= dependency_mtime) {
                     minimum_mtime
                 } else {
@@ -655,7 +651,7 @@ fn previous_dependency_changes(fingerprint: &Fingerprint) -> PreviousDependencyC
             metadata: fingerprint
                 .deps
                 .iter()
-                .any(|dependency| dependency.only_requires_rmeta),
+                .any(|dependency| dependency.carries_metadata),
         };
     };
 
@@ -664,7 +660,7 @@ fn previous_dependency_changes(fingerprint: &Fingerprint) -> PreviousDependencyC
         let dependency_modified = dependency.previous_output_mtime();
         if dependency_modified.is_none_or(|modified| modified > parent_modified) {
             changes.any = true;
-            changes.metadata |= dependency.only_requires_rmeta;
+            changes.metadata |= dependency.carries_metadata;
         }
     }
 
@@ -673,22 +669,23 @@ fn previous_dependency_changes(fingerprint: &Fingerprint) -> PreviousDependencyC
 
 /// An unchanged crate-local API hash cannot hide changed metadata inherited
 /// from a dependency, such as a newly available foreign trait implementation.
-fn has_changed_metadata_dependency(fingerprint: &Fingerprint) -> bool {
+/// A pipelined check can finish before its dependency finalizes that metadata.
+fn metadata_dependency_may_have_changed(fingerprint: &Fingerprint) -> bool {
     fingerprint
         .previously_changed_metadata_dependency
         .load(Ordering::Acquire)
         || fingerprint.deps.iter().any(|dependency| {
-            dependency.only_requires_rmeta
+            dependency.carries_metadata
                 && matches!(
                     dependency.fingerprint.build_state(),
-                    BuildState::BuiltChanged
+                    BuildState::Pending | BuildState::BuiltChanged
                 )
         })
 }
 
 pub(super) fn read_public_api_hash(path: &Path) -> Option<PublicApiHash> {
-    let file = paths::open_regular(path).ok()?;
-    let hash: PublicApiHash = serde_json::from_reader(io::BufReader::new(file)).ok()?;
+    let bytes = paths::read_regular_bounded(path, 1024).ok()?;
+    let hash: PublicApiHash = serde_json::from_slice(&bytes).ok()?;
     PublicApiHash::new(hash.version, &hash.value)
 }
 
@@ -1173,7 +1170,7 @@ pub fn prepare_target(
 
             let unchanged_public_api_hash =
                 old_public_api_hash.as_ref() == Some(&new_public_api_hash);
-            if unchanged_public_api_hash && !has_changed_metadata_dependency(fingerprint) {
+            if unchanged_public_api_hash && !metadata_dependency_may_have_changed(fingerprint) {
                 preserve_metadata_generation(fingerprint, previous_metadata.as_ref());
                 *fingerprint.fs_status.lock().unwrap() = FsStatus::OutputUnchanged {
                     unit: fingerprint.index,
@@ -1187,7 +1184,7 @@ pub fn prepare_target(
                 fingerprint.set_build_state(BuildState::BuiltChanged);
                 if unchanged_public_api_hash {
                     info!(
-                        "early_cutoff: unit {:?} built with unchanged public API hash {}, but metadata dependency changed; dependents must rebuild",
+                        "early_cutoff: unit {:?} built with unchanged public API hash {}, but metadata dependency may have changed; dependents must rebuild",
                         fingerprint.index, new_public_api_hash
                     );
                 } else {
@@ -1300,6 +1297,9 @@ struct DepFingerprint {
     /// actually requires the rmeta from what we depend on, so when checking
     /// mtime information all files other than the rmeta can be ignored.
     only_requires_rmeta: bool,
+    /// Rust libraries and proc macros can expose metadata to dependents even
+    /// when rustc needs the full artifact instead of a standalone rmeta file.
+    carries_metadata: bool,
     /// The dependency's fingerprint we recursively point to, containing all the
     /// other hash information we'd otherwise need.
     fingerprint: Arc<Fingerprint>,
@@ -1579,10 +1579,9 @@ impl<'de> Deserialize<'de> for DepFingerprint {
                 memoized_hash: Mutex::new(Some(MemoizedHash::new(hash))),
                 ..Fingerprint::new()
             }),
-            // This field is never read since it's only used in
-            // `check_filesystem` which isn't used by fingerprints loaded from
-            // disk.
+            // Scheduling uses the dependency edges from the live unit graph.
             only_requires_rmeta: false,
+            carries_metadata: false,
         })
     }
 }
@@ -2417,12 +2416,15 @@ impl DepFingerprint {
             util::hash_u64(dep.unit.pkg.package_id())
         };
 
+        let only_requires_rmeta = build_runner.only_requires_rmeta(parent, &dep.unit);
         Ok(DepFingerprint {
             pkg_id,
             name: dep.extern_crate_name,
             public: dep.public,
             fingerprint,
-            only_requires_rmeta: build_runner.only_requires_rmeta(parent, &dep.unit),
+            only_requires_rmeta,
+            carries_metadata: only_requires_rmeta
+                || (dep.unit.target.is_linkable() && !dep.unit.artifact.is_true()),
         })
     }
 }
@@ -2722,9 +2724,8 @@ fn calculate_normal(
         ("ohm-worktree-seeds", 6_u8).hash(&mut config);
     }
     if unit_consumes_public_api_hash(build_runner, unit) {
-        // Older implementations cannot soundly reuse the preserved metadata
-        // generations without propagating the corresponding link generations.
-        ("ohm-reduced-dependency-rebuild", 2_u8).hash(&mut config);
+        // Older generations could miss a changed link or retain diagnostics from a failed build.
+        ("ohm-reduced-dependency-rebuild", 3_u8).hash(&mut config);
     }
     if super::unit_suppresses_default_public_api_hash(build_runner, unit) {
         ("ohm-terminal-check-public-api-hash", 1_u8).hash(&mut config);
@@ -3078,7 +3079,10 @@ fn write_fingerprint_and_public_api_hash(
     match public_api_hash_update {
         PublicApiHashUpdate::Preserve => {}
         PublicApiHashUpdate::Write(public_api_hash) => {
-            paths::write_atomic(public_api_hash_path, serde_json::to_vec(&public_api_hash)?)?;
+            paths::write_atomic_no_follow(
+                public_api_hash_path,
+                serde_json::to_vec(&public_api_hash)?,
+            )?;
         }
         PublicApiHashUpdate::Remove => {
             if public_api_hash_path.exists() {
@@ -3192,15 +3196,15 @@ fn _compare_old_fingerprint(
     let old_fingerprint_json = paths::read(&old_hash_path.with_extension("json"))?;
     let old_fingerprint: Fingerprint = serde_json::from_str(&old_fingerprint_json)
         .with_context(|| internal("failed to deserialize json"))?;
-    // Fingerprint can be empty after a failed rebuild (see comment in prepare_target).
-    if !old_fingerprint_short.is_empty() {
-        debug_assert_eq!(
-            util::to_hex(old_fingerprint.hash_u64()),
-            old_fingerprint_short
-        );
+    let mut reason = new_fingerprint.compare(&old_fingerprint);
+    // A failed rebuild clears the short fingerprint, and interruption can leave the JSON
+    // from an older build. Keep its explanation, but only reuse outputs from a matching pair.
+    if reason.is_dependency_only()
+        && old_fingerprint_short != util::to_hex(old_fingerprint.hash_u64())
+    {
+        reason = DirtyReason::PreviousBuildIncomplete;
     }
 
-    let reason = new_fingerprint.compare(&old_fingerprint);
     Ok(FingerprintComparison::Dirty { reason })
 }
 
@@ -3973,8 +3977,64 @@ mod early_cutoff_tests {
             name: InternedString::new("test_dep"),
             public: false,
             only_requires_rmeta: true,
+            carries_metadata: true,
             fingerprint: fp,
         }
+    }
+
+    #[test]
+    fn a_short_fingerprint_from_another_build_cannot_authorize_early_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unit");
+        let with_dependency = |rustc| {
+            let mut dep = Fingerprint::new();
+            dep.rustc = rustc;
+            let mut fp = make_stale_due_to_dep();
+            fp.rustc = 1;
+            fp.deps.push(make_dep_fingerprint(Arc::new(dep)));
+            fp
+        };
+        let previous = with_dependency(1);
+        let current = with_dependency(2);
+        write_fingerprint(&path, &previous).unwrap();
+        // Simulate interruption after the new short hash is written, before the JSON.
+        std::fs::write(&path, util::to_hex(current.hash_u64())).unwrap();
+        assert!(matches!(
+            _compare_old_fingerprint(&path, &current).unwrap(),
+            FingerprintComparison::Dirty {
+                reason: DirtyReason::PreviousBuildIncomplete
+            }
+        ));
+    }
+
+    #[test]
+    fn restored_check_metadata_uses_the_build_script_result_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let stdout = dir.path().join("stdout");
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(&stdout, "").unwrap();
+        let invoked = FileTime::from_unix_time(1, 0);
+        filetime::set_file_mtime(&stdout, invoked).unwrap();
+        let result = worktree::record_script_result(
+            &dir.path().join(OHM_WORKTREE_SCRIPT_RESULT),
+            &stdout,
+            &out,
+            &crate::compiler::BuildOutput::default(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let generation = result.generation;
+        let mut script = Fingerprint::new();
+        script.outputs.push(stdout);
+        *script.script_result.get_mut().unwrap() = Some(result);
+        let mut dep = make_dep_fingerprint(Arc::new(script));
+        dep.only_requires_rmeta = false;
+        let mut check = Fingerprint::new();
+        check.deps.push(dep);
+
+        assert_eq!(restored_metadata_mtime(&check, invoked), Some(generation));
     }
 
     #[test]
@@ -4055,6 +4115,29 @@ mod early_cutoff_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn public_api_hash_replaces_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let sidecar = dir.path().join("unit.public-api-hash");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+        let mut fingerprint = Fingerprint::new();
+        fingerprint.rustc = 1;
+        let hash = PublicApiHash::new(1, "11111111111111111111111111111111").unwrap();
+
+        write_fingerprint_and_public_api_hash(
+            &dir.path().join("unit"),
+            &fingerprint,
+            &sidecar,
+            PublicApiHashUpdate::Write(hash),
+        )
+        .unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"keep");
+        assert!(read_public_api_hash(&sidecar).is_some());
+    }
+
     #[test]
     fn committed_short_hash_only_validates_one_current_comparison() {
         let temp = tempfile::tempdir().unwrap();
@@ -4132,12 +4215,14 @@ mod early_cutoff_tests {
     }
 
     #[test]
-    fn changed_metadata_dependency_propagates_through_unchanged_public_api() {
-        let dependency = make_fingerprint(FsStatus::Stale, BuildState::BuiltChanged);
-        let mut fingerprint = make_stale_due_to_dep();
-        fingerprint.deps.push(make_dep_fingerprint(dependency));
+    fn changed_or_pending_metadata_dependency_propagates_through_unchanged_public_api() {
+        for state in [BuildState::BuiltChanged, BuildState::Pending] {
+            let dependency = make_fingerprint(FsStatus::Stale, state);
+            let mut fingerprint = make_stale_due_to_dep();
+            fingerprint.deps.push(make_dep_fingerprint(dependency));
 
-        assert!(has_changed_metadata_dependency(&fingerprint));
+            assert!(metadata_dependency_may_have_changed(&fingerprint));
+        }
     }
 
     #[test]
@@ -4155,18 +4240,19 @@ mod early_cutoff_tests {
             .previously_changed_metadata_dependency
             .store(true, Ordering::Release);
 
-        assert!(has_changed_metadata_dependency(&fingerprint));
+        assert!(metadata_dependency_may_have_changed(&fingerprint));
     }
 
     #[test]
-    fn changed_full_artifact_dependency_does_not_propagate_metadata_only_state() {
+    fn changed_non_rust_dependency_does_not_propagate_metadata() {
         let dependency = make_fingerprint(FsStatus::Stale, BuildState::BuiltChanged);
         let mut dependency = make_dep_fingerprint(dependency);
         dependency.only_requires_rmeta = false;
+        dependency.carries_metadata = false;
         let mut fingerprint = make_stale_due_to_dep();
         fingerprint.deps.push(dependency);
 
-        assert!(!has_changed_metadata_dependency(&fingerprint));
+        assert!(!metadata_dependency_may_have_changed(&fingerprint));
     }
 
     #[test]
@@ -4175,7 +4261,7 @@ mod early_cutoff_tests {
         let mut fingerprint = make_stale_due_to_dep();
         fingerprint.deps.push(make_dep_fingerprint(dependency));
 
-        assert!(!has_changed_metadata_dependency(&fingerprint));
+        assert!(!metadata_dependency_may_have_changed(&fingerprint));
     }
 
     #[test]
