@@ -10,6 +10,7 @@ use filetime::FileTime;
 
 use crate::CargoResult;
 use crate::compiler::Layout;
+use crate::compiler::build_runner::is_unused_extern_notification;
 use crate::compiler::fingerprint::dep_info::{DepInfoPathType, EncodedDepInfo};
 use crate::compiler::fingerprint::{OHM_WORKTREE_SCRIPT_RERUN, OHM_WORKTREE_SCRIPT_RESULT};
 use crate::compiler::layout::PrivateBuildLease;
@@ -64,7 +65,7 @@ pub fn worktree_add(gctx: &GlobalContext, opts: &WorktreeOptions) -> CargoResult
     let destination = resolve_parent_dirs(&opts.path, gctx.cwd())?;
     ensure_absent(&destination, "worktree destination")?;
     ensure!(
-        !destination.starts_with(&git_root) && !git_root.starts_with(&destination),
+        !storage_overlaps(&destination, &git_root)?,
         "the new worktree must be outside the source worktree"
     );
 
@@ -76,7 +77,7 @@ pub fn worktree_add(gctx: &GlobalContext, opts: &WorktreeOptions) -> CargoResult
     if let Some(target) = &target {
         ensure_absent(target, "destination target directory")?;
         ensure!(
-            !destination.starts_with(target),
+            !storage_starts_with(&destination, target)?,
             "destination target directory must not contain the new worktree"
         );
     }
@@ -88,13 +89,13 @@ pub fn worktree_add(gctx: &GlobalContext, opts: &WorktreeOptions) -> CargoResult
     ] {
         let protected = physical_storage_path(&protected, gctx.cwd())?;
         ensure!(
-            !destination.starts_with(&protected) && !protected.starts_with(&destination),
+            !storage_overlaps(&destination, &protected)?,
             "worktree destination overlaps source storage: {}",
             protected.display()
         );
         if let Some(target) = &target {
             ensure!(
-                !target.starts_with(&protected) && !protected.starts_with(target),
+                !storage_overlaps(target, &protected)?,
                 "destination target directory overlaps source storage: {}",
                 protected.display()
             );
@@ -502,8 +503,8 @@ fn clone_tree(
         let source = entry.path();
         let destination = destination.join(&name);
         if ty.is_dir() {
-            let build_script = has_build_script_execution(&source)?;
-            if build_script && !has_build_script_result(&source)? {
+            let action = seed_action(&source)?;
+            if matches!(action, SeedAction::Skip) {
                 continue;
             }
             if !clone_tree(
@@ -517,7 +518,7 @@ fn clone_tree(
             )? {
                 return Ok(false);
             }
-            if build_script {
+            if matches!(action, SeedAction::RerunScript) {
                 // A snapshot is evidence for comparing the next execution,
                 // never permission to skip a script in a different checkout.
                 fs::write(
@@ -565,21 +566,39 @@ fn clone_tree(
     Ok(true)
 }
 
-fn has_build_script_execution(unit: &Path) -> CargoResult<bool> {
+enum SeedAction {
+    Clone,
+    RerunScript,
+    Skip,
+}
+
+/// Decides whether a private unit can be imported before the recipient's first command.
+fn seed_action(unit: &Path) -> CargoResult<SeedAction> {
     let fingerprint = unit.join("fingerprint");
     if !plain_directory(&fingerprint)? {
-        return Ok(false);
+        return Ok(SeedAction::Clone);
     }
+    let mut action = SeedAction::Clone;
     for entry in fs::read_dir(fingerprint)? {
-        if entry?
-            .file_name()
-            .to_string_lossy()
-            .starts_with("run-build-script-")
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("run-build-script-") {
+            if !has_build_script_result(unit)? {
+                return Ok(SeedAction::Skip);
+            }
+            action = SeedAction::RerunScript;
+        }
+        // The recipient hasn't chosen a message format yet. A fresh unit
+        // would replay the donor's rendered warnings even for a short check.
+        if name.starts_with("output-")
+            && !cargo_util::paths::read_regular_bounded(&entry.path(), 1024 * 1024)
+                .is_ok_and(|bytes| is_unused_extern_notification(&bytes))
         {
-            return Ok(true);
+            return Ok(SeedAction::Skip);
         }
     }
-    Ok(false)
+    Ok(action)
 }
 
 fn has_build_script_result(unit: &Path) -> CargoResult<bool> {
@@ -590,7 +609,7 @@ fn has_build_script_result(unit: &Path) -> CargoResult<bool> {
     }
 }
 
-/// Rebases generated-file dependencies into the recipient's private namespace.
+/// Marks imported inputs for revalidation and rebases generated-file dependencies.
 fn relocate_dep_info(path: &Path, old_prefix: &Path, new_prefix: &Path) -> CargoResult<bool> {
     let Some(mut info) = EncodedDepInfo::parse(&fs::read(path)?) else {
         // Unknown formats cannot certify source contents in the recipient.
@@ -598,7 +617,8 @@ fn relocate_dep_info(path: &Path, old_prefix: &Path, new_prefix: &Path) -> Cargo
         return Ok(false);
     };
     // Rewrite older observer records as incomplete even when no paths need rebasing.
-    let mut changed = info.observer.is_some();
+    let mut changed = !info.worktree_import || info.observer.is_some();
+    info.worktree_import = true;
     for (kind, path, _) in &mut info.files {
         if matches!(
             kind,
@@ -664,6 +684,88 @@ fn resolve_parent_dirs(path: &Path, cwd: &Path) -> CargoResult<PathBuf> {
     }
 }
 
+/// Checks containment in either direction before the checkout or its private locks exist.
+fn storage_overlaps(left: &Path, right: &Path) -> CargoResult<bool> {
+    Ok(storage_starts_with(left, right)? || storage_starts_with(right, left)?)
+}
+
+/// Finds the on-disk prefix of an absolute storage path without creating its missing tail.
+fn existing_storage_ancestor(path: &Path) -> io::Result<(&Path, fs::Metadata)> {
+    for ancestor in path.ancestors() {
+        match fs::metadata(ancestor) {
+            Ok(metadata) => return Ok((ancestor, metadata)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
+/// Compares resolved storage paths using the filesystem's lookup rules for missing names.
+fn storage_starts_with(path: &Path, base: &Path) -> CargoResult<bool> {
+    if path.starts_with(base) {
+        return Ok(true);
+    }
+    let (left, left_metadata) = existing_storage_ancestor(path)?;
+    let (right, right_metadata) = existing_storage_ancestor(base)?;
+    if !left_metadata.is_dir() || !right_metadata.is_dir() {
+        return Ok(false);
+    }
+    let same_directory = |candidate: &Path| -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = fs::metadata(candidate)?;
+            Ok((metadata.dev(), metadata.ino()) == (right_metadata.dev(), right_metadata.ino()))
+        }
+        #[cfg(not(unix))]
+        same_file::is_same_file(candidate, right)
+    };
+    if right == base {
+        for ancestor in left.ancestors() {
+            if ancestor == right || same_directory(ancestor)? {
+                return Ok(true);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        return crate::util::mountinfo::is_bind_descendant(left, right);
+        #[cfg(not(target_os = "linux"))]
+        return Ok(false);
+    }
+    if left != right && !same_directory(left)? {
+        return Ok(false);
+    }
+    let mut remaining = path.strip_prefix(left)?.iter();
+    let mut missing = Vec::new();
+    for b in base.strip_prefix(right)? {
+        let Some(a) = remaining.next() else {
+            return Ok(false);
+        };
+        if a != b {
+            missing.push((a, b));
+        }
+    }
+    if missing.is_empty() {
+        return Ok(true);
+    }
+    // Both tails are absent under the same directory. Probe differing names on that
+    // filesystem without creating either requested path. This also handles Unicode aliases.
+    let probe = tempfile::tempdir_in(left)?;
+    for (a, b) in missing {
+        let entry = probe.path().join(a);
+        fs::create_dir(&entry)?;
+        if !probe.path().join(b).try_exists()? {
+            return Ok(false);
+        }
+        fs::remove_dir(entry)?;
+    }
+    Ok(true)
+}
+
 fn ensure_absent(path: &Path, description: &str) -> CargoResult<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -719,6 +821,64 @@ fn plain_directory(path: &Path) -> CargoResult<bool> {
 mod tests {
     use super::*;
     use crate::compiler::{OHM_WORKTREE_SEED_LOCAL_PROC_MACRO_MARKER, OHM_WORKTREE_SEED_MARKER};
+
+    #[test]
+    fn storage_aliases_can_have_different_numbers_of_ancestors() -> CargoResult<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("storage");
+        let directory = root.path().join("several/levels");
+        fs::create_dir(&source)?;
+        fs::create_dir_all(&directory)?;
+        let alias = directory.join("view");
+        // A symlink lets the test give a directory two names without mounting a filesystem.
+        std::os::unix::fs::symlink(&source, &alias)?;
+        assert!(storage_overlaps(&source.join("new"), &alias.join("new"))?);
+        assert!(storage_overlaps(
+            &alias.join("new"),
+            &source.join("new/child")
+        )?);
+        assert!(storage_overlaps(&source, &alias.join("new/child"))?);
+        assert!(!storage_overlaps(&source.join("one"), &alias.join("two"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn imported_dep_info_rechecks_module_paths_in_the_recipient() -> CargoResult<()> {
+        use crate::compiler::fingerprint::dep_info::parse_dep_info;
+
+        let root = tempfile::tempdir()?;
+        let pkg = root.path().join("app");
+        let dep = root.path().join("dep-lib-app");
+        fs::create_dir_all(pkg.join("src/data"))?;
+        fs::write(pkg.join("src/data/mod.rs"), "")?;
+        let mut info = EncodedDepInfo::default();
+        info.files.push((
+            DepInfoPathType::PackageRootRelative,
+            "src/data/mod.rs".into(),
+            None,
+        ));
+        fs::write(&dep, info.serialize()?)?;
+        assert!(relocate_dep_info(&dep, Path::new("from"), Path::new("to"))?);
+        assert!(parse_dep_info(&pkg, root.path(), &dep)?.is_some());
+        fs::write(pkg.join("src/data.rs"), "")?;
+        assert!(parse_dep_info(&pkg, root.path(), &dep)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_layout_independent_messages_can_be_seeded() -> CargoResult<()> {
+        let unit = tempfile::tempdir()?;
+        let fingerprint = unit.path().join("fingerprint");
+        fs::create_dir(&fingerprint)?;
+        let output = fingerprint.join("output-lib-foo");
+        let unused = r#"{"$message_type":"unused_extern","unused_extern_names":[]}"#;
+        let warning = r#"{"$message_type":"diagnostic","rendered":"warning"}"#;
+        fs::write(&output, format!("{unused}\n"))?;
+        assert!(matches!(seed_action(unit.path())?, SeedAction::Clone));
+        fs::write(&output, format!("{unused}\n{warning}\n"))?;
+        assert!(matches!(seed_action(unit.path())?, SeedAction::Skip));
+        Ok(())
+    }
 
     #[test]
     fn unsupported_clone_discards_both_stages_and_their_counts() -> CargoResult<()> {
