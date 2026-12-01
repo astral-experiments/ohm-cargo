@@ -3289,6 +3289,142 @@ fn early_cutoff_rechecks_included_dependency_metadata() {
 }
 
 #[cargo_test]
+fn early_cutoff_rechecks_generated_rust_library() {
+    check_generated_rust_library(GeneratedCratePath::Producer, false);
+}
+
+#[cargo_test]
+fn early_cutoff_rechecks_library_published_by_sibling() {
+    check_generated_rust_library(GeneratedCratePath::Sibling, false);
+}
+
+#[cargo_test]
+fn early_cutoff_rechecks_library_rebuilt_before_consumer() {
+    check_generated_rust_library(GeneratedCratePath::Sibling, true);
+}
+
+#[cargo_test]
+fn early_cutoff_rechecks_separately_rebuilt_extern() {
+    check_generated_rust_library(GeneratedCratePath::Rustc, true);
+}
+
+#[derive(PartialEq)]
+enum GeneratedCratePath {
+    Producer,
+    Sibling,
+    Rustc,
+}
+
+/// Changes the library without changing the API hash of the package that built it.
+fn check_generated_rust_library(path: GeneratedCratePath, split_build: bool) {
+    let wrapper = public_api_hash_wrapper();
+    let mut manifest = String::from(
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2024'\n[dependencies]\ndep = { path = 'dep' }\n",
+    );
+    let mut app = project();
+    if path == GeneratedCratePath::Sibling {
+        manifest.push_str("publisher = { path = 'publisher' }\n");
+        app = app
+            .file(
+                "publisher/Cargo.toml",
+                &basic_manifest("publisher", "0.1.0"),
+            )
+            .file("publisher/src/lib.rs", "")
+            .file(
+                "publisher/build.rs",
+                r#"
+                    fn main() {
+                        let path = std::env::var("GENERATED_DIR").unwrap();
+                        println!("cargo::rerun-if-env-changed=GENERATED_DIR");
+                        println!("cargo::rustc-link-search={path}");
+                    }
+                "#,
+            );
+    }
+    let p = app
+        .file("Cargo.toml", &manifest)
+        .file(
+            "src/lib.rs",
+            "extern crate generated; const _: () = assert!(generated::VALUE == 1);",
+        )
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file("dep/src/lib.rs", "")
+        .file("dep/generated.rs", "pub const VALUE: u32 = 1;")
+        .file(
+            "dep/build.rs",
+            r#"
+                use std::{env, process::Command};
+                fn main() {
+                    let out = env::var("OUT_DIR").unwrap();
+                    println!("cargo::rerun-if-changed=generated.rs");
+                    if env::var_os("PUBLISH_SELF").is_some() {
+                        println!("cargo::rustc-link-search={out}");
+                    }
+                    assert!(Command::new(env::var_os("RUSTC").unwrap())
+                        .args(["--crate-type=rlib", "generated.rs", "--out-dir", &out])
+                        .status().unwrap().success());
+                }
+            "#,
+        )
+        .build();
+    let cargo = |command: &str| {
+        let mut cmd = p.cargo(command);
+        cmd.env("RUSTC_WRAPPER", &wrapper)
+            .env("RUSTFLAGS", "-Zpublic-api-hash");
+        if path == GeneratedCratePath::Producer {
+            cmd.env("PUBLISH_SELF", "1");
+        }
+        cmd
+    };
+    let command = if split_build {
+        "build --release"
+    } else {
+        "check"
+    };
+    let generate = || {
+        cargo(command).args(&["-p", "dep"]).run();
+    };
+
+    if path != GeneratedCratePath::Producer {
+        generate();
+    }
+    let check = || {
+        let library = || {
+            p.glob("target/**/out/libgenerated.rlib")
+                .next()
+                .unwrap()
+                .unwrap()
+        };
+        match path {
+            GeneratedCratePath::Producer => cargo(command),
+            GeneratedCratePath::Sibling => {
+                let mut cmd = cargo(command);
+                cmd.env("GENERATED_DIR", library().parent().unwrap());
+                cmd
+            }
+            GeneratedCratePath::Rustc => {
+                let mut cmd = cargo("rustc --release --lib -- --extern");
+                cmd.arg(format!("generated={}", library().display()));
+                cmd
+            }
+        }
+    };
+    check().run();
+    if is_coarse_mtime() {
+        sleep_ms(1000);
+    }
+    p.change_file("dep/generated.rs", "pub const VALUE: u32 = 2;");
+    if split_build {
+        // The producer can preserve its old .rmeta timestamp across invocations.
+        generate();
+    }
+    check()
+        .with_status(101)
+        .with_stderr_contains("error[E0080]: [..]")
+        .run();
+}
+
+#[cargo_test]
 fn early_cutoff_skips_check_dependents() {
     assert_early_cutoff_checks_dependents("check", Some("-Zpublic-api-hash"), "dep\n");
 }
@@ -7421,4 +7557,295 @@ fn checked_bundled_archive_reopens_the_git_dependency_search_path() {
     fs::remove_file(&lookup).unwrap();
     std::os::unix::fs::symlink(next, lookup).unwrap();
     run().with_stdout_data("9\n").run();
+}
+
+#[cfg(feature = "ohm-defaults")]
+#[cargo_test]
+fn whole_crate_hash_hint_follows_binary_usage_and_current_graph() {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    if cargo_test_support::process(rustc)
+        .args(&["-Zohm-prefer-full-crate-hash", "--print=sysroot"])
+        .exec_with_output()
+        .is_err()
+    {
+        return;
+    }
+    let main = r#"fn main() { println!("{}", app::value()); }"#;
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2024"
+            [workspace]
+            members = ["client"]
+        "#,
+        )
+        .file("src/lib.rs", "pub fn value() -> u8 { 1 }")
+        .file("src/main.rs", "fn main() {}")
+        .file(
+            "client/Cargo.toml",
+            r#"
+            [package]
+            name = "client"
+            version = "0.1.0"
+            edition = "2024"
+            [dependencies]
+            app = { path = ".." }
+        "#,
+        )
+        .file("client/src/main.rs", main)
+        .build();
+    let invoke = |op: &str, selection: &str, hinted| {
+        let mut cmd = p.cargo(&format!("-Zohm-defaults {op} -v {selection}"));
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("CARGO_INCREMENTAL", "1")
+            .env_remove("LIBRARY_PATH");
+        let hint = "[..]-Zohm-prefer-full-crate-hash[..]";
+        if hinted {
+            cmd.with_stderr_contains(hint);
+        } else {
+            cmd.with_stderr_does_not_contain(hint);
+        }
+        cmd
+    };
+    invoke("check", "-p app", false).run();
+    p.change_file("src/lib.rs", "pub fn value() -> u8 { 0 }");
+    invoke("check", "-p app", true).run();
+    let build = |selection: &str, hinted| invoke("build", selection, hinted);
+    build("-p app", false).run();
+    p.change_file("src/lib.rs", "pub fn value() -> u8 { 2 }");
+    build("-p app", true).run();
+    build("--workspace", false)
+        .with_stderr_does_not_contain("[..]--crate-name app [..]")
+        .run();
+    p.process(p.bin("client")).with_stdout_contains("2").run();
+    p.change_file("src/lib.rs", "pub fn value() -> u8 { 3 }");
+    build("--workspace", false).run();
+    p.process(p.bin("client")).with_stdout_contains("3").run();
+
+    // The previous receipt can be stale. Compile the new consumer as usual.
+    p.change_file("src/main.rs", main);
+    p.change_file("src/lib.rs", "pub fn value() -> u8 { 4 }");
+    build("-p app", true).run();
+    p.process(p.bin("app")).with_stdout_contains("4").run();
+    p.change_file("src/lib.rs", "pub fn value() -> u8 { 5 }");
+    build("-p app", false).run();
+    p.process(p.bin("app")).with_stdout_contains("5").run();
+}
+
+#[cfg(feature = "ohm-defaults")]
+fn supports_terminal_declaration_hash() -> bool {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    cargo_test_support::process(rustc)
+        .args(&["-Zohm-terminal-check-hash", "--print=sysroot"])
+        .exec_with_output()
+        .is_ok()
+}
+
+#[cfg(feature = "ohm-defaults")]
+#[cargo_test]
+fn terminal_declaration_hash_follows_the_graph_and_cached_diagnostics() {
+    if !supports_terminal_declaration_hash() {
+        return;
+    }
+    let manifest = |name| {
+        format!(
+            r#"
+                [package]
+                name = "{name}"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                dep = {{ path = "../dep" }}
+            "#
+        )
+    };
+    let source =
+        "fn internal() {}\n/// Copy a number.\npub fn value(n: u8) -> u8 { internal(); n }";
+    let shifted = source.replace("internal() {}", "internal() {\n    let _ = 0;\n}");
+    let client = "fn main() { let _: u8 = dep::value(1); }";
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["dep", "client", "reader"]
+            resolver = "3"
+            "#,
+        )
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file("dep/src/lib.rs", source)
+        .file("client/Cargo.toml", &manifest("client"))
+        .file("client/src/main.rs", client)
+        .file("reader/Cargo.toml", &manifest("reader"))
+        .file("reader/src/lib.rs", "pub use dep::value;")
+        .build();
+    let check = |selection: &str, hinted| {
+        let mut cmd = p.cargo(&format!("-Zohm-defaults check -v -p client {selection}"));
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("CARGO_INCREMENTAL", "1")
+            .env_remove("LIBRARY_PATH");
+        let hint = "[..]-Zohm-terminal-check-hash[..]";
+        if hinted {
+            cmd.with_stderr_contains(hint);
+        } else {
+            cmd.with_stderr_does_not_contain(hint);
+        }
+        cmd
+    };
+    check("", true).run();
+    p.change_file("dep/src/lib.rs", &shifted);
+    check("", true)
+        .with_stderr_does_not_contain("[..]--crate-name client [..]")
+        .run();
+    check("-p reader", false)
+        .with_stderr_contains("[..]--crate-name dep [..]")
+        .run();
+    check("", true).run();
+    p.change_file(
+        "client/src/main.rs",
+        "fn main() { let unused: u8 = dep::value(1); }",
+    );
+    check("", false)
+        .with_stderr_contains("[WARNING] unused variable: `unused`")
+        .run();
+    p.change_file("dep/src/lib.rs", source);
+    check("", false)
+        .with_stderr_contains("[..]--crate-name client [..]")
+        .run();
+    p.change_file("client/src/main.rs", client);
+    check("", false).run();
+    p.change_file("dep/src/lib.rs", &source.replace("u8", "u32"));
+    check("", true)
+        .with_status(101)
+        .with_stderr_contains("error[E0308]: mismatched types")
+        .run();
+}
+
+#[cfg(feature = "ohm-defaults")]
+#[cargo_test]
+fn terminal_declaration_hash_refreshes_unselected_binary_diagnostics() {
+    if !supports_terminal_declaration_hash() {
+        return;
+    }
+    let source = "pub fn f<'a, 'b: 'a, 'c>(x: &'a str, _: &'b str, _: &'c str) -> &'a str { x }";
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                dep = { path = "dep" }
+            "#,
+        )
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file("dep/src/lib.rs", source)
+        .file(
+            "src/bin/a.rs",
+            r#"fn main() { dep::f::<'static, 'static>("", "", ""); }"#,
+        )
+        .file("src/bin/b.rs", r#"fn main() { dep::f("", "", ""); }"#)
+        .build();
+    let check = |binary: &str| {
+        let mut cmd = p.cargo(&format!("-Zohm-defaults check -v --bin {binary}"));
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("CARGO_INCREMENTAL", "1")
+            .env_remove("LIBRARY_PATH");
+        cmd
+    };
+    check("a").with_stderr_contains("[..]lib.rs:1:22").run();
+    check("b")
+        .with_stderr_does_not_contain("[..]--crate-name dep [..]")
+        .run();
+    p.change_file("dep/src/lib.rs", &format!("{0}{source}", "\n".repeat(10)));
+    check("b")
+        .with_stderr_contains("[..]-Zohm-terminal-check-hash[..]")
+        .with_stderr_does_not_contain("[..]--crate-name b [..]")
+        .run();
+    check("a")
+        .with_stderr_contains("[..]lib.rs:11:22")
+        .with_stderr_does_not_contain("[..]--crate-name dep [..]")
+        .run();
+    for bin in ["b", "a"] {
+        check(bin)
+            .with_stderr_does_not_contain("[..]--crate-name [..]")
+            .run();
+    }
+
+    let messages = p
+        .glob("target/**/output-bin-a")
+        .map(Result::unwrap)
+        .next()
+        .expect("cached warning");
+    std::fs::remove_file(messages).unwrap();
+    p.change_file("dep/src/lib.rs", source);
+    check("a")
+        .with_stderr_does_not_contain("[..]-Zohm-terminal-check-hash[..]")
+        .with_stderr_contains("[..]lib.rs:1:22")
+        .run();
+}
+
+#[cfg(feature = "ohm-defaults")]
+#[cargo_test]
+fn terminal_declaration_hash_replays_local_warnings() {
+    if !supports_terminal_declaration_hash() {
+        return;
+    }
+    let source = "#[deprecated(note = \"use other\")]\npub fn f() {}";
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                dep = { path = "dep" }
+            "#,
+        )
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file("dep/src/lib.rs", source)
+        .file("src/main.rs", "fn main() { dep::f(); }")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("-Zohm-defaults check -v -p app");
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("CARGO_INCREMENTAL", "1")
+            .env_remove("LIBRARY_PATH");
+        cmd
+    };
+    let warning = "[WARNING] use of deprecated function `dep::f`: use other";
+    check().with_stderr_contains(warning).run();
+    // Move just the declaration. Rustc still hashes the attribute's location.
+    p.change_file("dep/src/lib.rs", &source.replace("pub fn", "\npub fn"));
+    check()
+        .with_stderr_contains(warning)
+        .with_stderr_contains("[..]-Zohm-terminal-check-hash[..]")
+        .with_stderr_does_not_contain("[..]--crate-name app [..]")
+        .run();
+    p.change_file("dep/src/lib.rs", &source.replace("use other", "use new"));
+    check()
+        .with_stderr_contains("[WARNING] use of deprecated function `dep::f`: use new")
+        .with_stderr_contains("[..]--crate-name app [..]")
+        .run();
+
+    p.change_file(
+        "src/main.rs",
+        "macro_rules! m { () => { dep::f() }; } fn main() { m!(); }",
+    );
+    check().run();
+    p.change_file("dep/src/lib.rs", source);
+    check()
+        .with_stderr_contains(warning)
+        .with_stderr_does_not_contain("[..]-Zohm-terminal-check-hash[..]")
+        .run();
 }
