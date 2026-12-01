@@ -162,6 +162,8 @@ const OHM_INCREMENTAL_CODEGEN_RUSTFLAGS: [&str; 2] =
 
 /// Marks a workspace/profile namespace prepared under the current seed policy.
 pub(crate) const OHM_WORKTREE_SEED_MARKER: &str = ".ohm-worktree-seed-v7";
+/// Cargo supplies this package root for physical source paths observed in compiled code.
+pub(crate) const OHM_WORKTREE_SOURCE_PATHS: &str = "__CARGO_OHM_WORKTREE_SOURCE_PATHS";
 /// Permanently excludes a namespace with unsupported inputs from seeding.
 pub(crate) const OHM_WORKTREE_SEED_DENY_MARKER: &str = ".ohm-worktree-seed-deny-v7";
 /// Requires explicit trust at import time, including when a recipient is re-exported.
@@ -236,31 +238,13 @@ fn has_remap_path_prefix(args: &[impl AsRef<str>]) -> bool {
         .any(|arg| arg == "--remap-path-prefix" || arg.starts_with("--remap-path-prefix="))
 }
 
-/// Checks whether the effective codegen options produce a source-based coverage map.
-fn instruments_coverage<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
-    let mut coverage = false;
-    while let Some(arg) = args.next() {
-        let option = match arg {
-            "-C" | "--codegen" => args.next(),
-            _ => arg
-                .strip_prefix("-C")
-                .or_else(|| arg.strip_prefix("--codegen=")),
-        };
-        if let Some(option) = option {
-            let (name, value) = option.split_once('=').unwrap_or((option, "yes"));
-            if matches!(name, "instrument-coverage" | "instrument_coverage") {
-                coverage = !matches!(value, "0" | "n" | "no" | "off" | "false");
-            }
-        }
-    }
-    coverage
-}
-
-/// Keeps mutable-package source identities stable when a completed build is
-/// copied into a new worktree. Immutable dependencies retain their existing
-/// compiler flags and shared-cache fingerprints.
-fn unit_uses_ohm_worktree_seeds(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
-    let flags = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+/// Keeps source identities in compiled artifacts stable across seeded worktrees.
+fn worktree_seed_remap(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> Option<WorktreeSeedRemap> {
+    let rustdoc = unit.mode.is_doc() || unit.mode.is_doc_scrape();
+    let flags = if rustdoc {
         &unit.rustdocflags
     } else {
         &unit.rustflags
@@ -277,17 +261,81 @@ fn unit_uses_ohm_worktree_seeds(build_runner: &BuildRunner<'_, '_>, unit: &Unit)
         .map(|arg| arg.as_str())
         .chain(extra_args.iter().map(String::as_str))
         .chain(flags.iter().map(String::as_str));
-    build_runner.bcx.gctx.cli_unstable().ohm_worktree_seeds()
+    let enabled = build_runner.bcx.gctx.cli_unstable().ohm_worktree_seeds()
         && !unit.is_std
         && unit.pkg.package_id().source_id().is_path()
-        // The seed's cwd mapping wins over explicit rules, including rules in response files.
-        && unit.profile.trim_paths.is_none()
-        && !has_remap_path_prefix(&unit.profile.rustflags)
-        && !has_remap_path_prefix(flags)
-        && !has_remap_path_prefix(extra_args)
-        && !compiler_args.clone().any(|arg| arg.starts_with('@'))
-        // llvm-cov opens the source filenames embedded in instrumented artifacts.
-        && !instruments_coverage(compiler_args)
+        && unit.profile.trim_paths.is_none();
+    if !enabled {
+        return None;
+    }
+    // Rustdoc requires -Zunstable-options for --remap-path-scope. Rustc accepts
+    // only one scope, so preserve any scope already supplied by the caller.
+    let mut use_object_scope = !rustdoc;
+    let mut local_inputs = true;
+    let mut local_sources = true;
+    let mut coverage = false;
+    let skip_remap = may_have_compiler_option(compiler_args, |name, value, possible_operand| {
+        match name {
+            // The seed's cwd mapping wins over explicit rules.
+            "remap-path-prefix" => return true,
+            "remap-path-scope" => {
+                use_object_scope = false;
+                local_sources = false;
+            }
+            "remap-cwd-prefix" | "remap_cwd_prefix" => {
+                use_object_scope = false;
+                local_inputs = false;
+            }
+            // llvm-cov opens the source filenames embedded in instrumented artifacts.
+            "instrument-coverage" | "instrument_coverage" => {
+                coverage = !matches!(value, "0" | "n" | "no" | "off" | "false");
+            }
+            _ => return false,
+        }
+        possible_operand
+    });
+    if skip_remap || coverage {
+        return None;
+    }
+    let flags: &'static [&str] = if use_object_scope {
+        &[OHM_WORKTREE_SEED_RUSTFLAG, "--remap-path-scope=object"]
+    } else {
+        &[OHM_WORKTREE_SEED_RUSTFLAG]
+    };
+    Some(WorktreeSeedRemap {
+        flags,
+        local_inputs,
+        local_sources: local_inputs && local_sources,
+    })
+}
+
+#[derive(Hash)]
+struct WorktreeSeedRemap {
+    flags: &'static [&'static str],
+    local_inputs: bool,
+    local_sources: bool,
+}
+
+fn add_worktree_seed_flags(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    cmd: &mut ProcessBuilder,
+) {
+    const INPUT_PATHS: &str = "__CARGO_OHM_WORKTREE_INPUT_PATHS";
+    cmd.env_remove(INPUT_PATHS);
+    cmd.env_remove(OHM_WORKTREE_SOURCE_PATHS);
+    let Some(remap) = worktree_seed_remap(build_runner, unit) else {
+        return;
+    };
+    // Keep the checkout out of the incremental compatibility hash. The compiler
+    // can still use the physical file when file!() selects a compile-time input.
+    cmd.args(remap.flags);
+    if remap.local_inputs {
+        cmd.env(INPUT_PATHS, "1");
+    }
+    if remap.local_sources {
+        cmd.env(OHM_WORKTREE_SOURCE_PATHS, unit.pkg.root());
+    }
 }
 
 /// A library can assemble external inputs before any executable is linked.
@@ -312,7 +360,7 @@ fn unit_fingerprint_method(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> CargoResult<FingerprintMethod> {
-    if unit_uses_ohm_worktree_seeds(build_runner, unit)
+    if worktree_seed_remap(build_runner, unit).is_some()
         || fingerprint::unit_can_use_early_cutoff(build_runner, unit)
         || fingerprint::unit_can_use_relink_only(build_runner, unit)
     {
@@ -334,7 +382,7 @@ fn unit_worktree_seed_namespace(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> Option<PathBuf> {
-    (unit_uses_ohm_worktree_seeds(build_runner, unit)
+    (worktree_seed_remap(build_runner, unit).is_some()
         && build_runner.bcx.ws.shared_registry_cache_enabled())
     .then(|| build_runner.files().worktree_seed_namespace(unit))
 }
@@ -1359,40 +1407,7 @@ fn may_set_rustc_option(
                 .iter()
                 .map(String::as_str),
         );
-    let mut arguments = arguments.peekable();
-    while let Some(argument) = arguments.next() {
-        if argument.starts_with('@') {
-            return true;
-        }
-        let (name, value) = if let Some(long) = argument.strip_prefix("--") {
-            long.split_once('=').unwrap_or((long, ""))
-        } else if let Some(short) = argument.strip_prefix('-') {
-            // rustc accepts grouped short options such as `-gochosen`.
-            let Some(pair) = short
-                .trim_start_matches(['g', 'O', 'v'])
-                .split_at_checked(1)
-            else {
-                continue;
-            };
-            pair
-        } else {
-            continue;
-        };
-        let value = if value.is_empty() {
-            arguments.peek().copied().unwrap_or_default()
-        } else {
-            value
-        };
-        let (name, value) = if matches!(name, "C" | "codegen" | "Z") {
-            value.split_once('=').unwrap_or((value, ""))
-        } else {
-            (name, value)
-        };
-        if matches(name, value) {
-            return true;
-        }
-    }
-    false
+    may_have_compiler_option(arguments, |name, value, _| matches(name, value))
 }
 
 /// Visits possible options, including `-C` and `-Z` suboptions. Returns true on a
@@ -3103,12 +3118,7 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
             base.arg("-Zpublic-api-hash=no");
         }
     }
-    if unit_uses_ohm_worktree_seeds(build_runner, unit) {
-        // Unlike a checkout-specific --remap-path-prefix, this keeps the real
-        // working directory out of rustc's incremental compatibility hash.
-        // Both the donor build and later builds must use this same mode.
-        base.arg(OHM_WORKTREE_SEED_RUSTFLAG);
-    }
+    add_worktree_seed_flags(build_runner, unit, &mut base);
     build_base_args(build_runner, &mut base, unit)?;
     if unit.pkg.manifest().is_embedded() {
         if !gctx.cli_unstable().script {
@@ -3207,9 +3217,7 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
     // script_metadata is not needed here, it is only for tests.
     let mut rustdoc = build_runner.compilation.rustdoc_process(unit, None)?;
     let wants_json_output = build_runner.bcx.build_config.intent.wants_doc_json_output();
-    if unit_uses_ohm_worktree_seeds(build_runner, unit) {
-        rustdoc.arg(OHM_WORKTREE_SEED_RUSTFLAG);
-    }
+    add_worktree_seed_flags(build_runner, unit, &mut rustdoc);
     if unit.pkg.manifest().is_embedded() {
         if !bcx.gctx.cli_unstable().script {
             anyhow::bail!(

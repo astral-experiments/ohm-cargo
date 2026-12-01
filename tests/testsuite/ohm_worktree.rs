@@ -50,6 +50,14 @@ fn coverage_uses_source_paths_from_the_checkout() {
     for (profile, flags, remapped) in [
         ("dev", "-Cinstrument-coverage", false),
         ("dev", "--codegen instrument_coverage=yes", false),
+        ("dev", "-gCinstrument-coverage", false),
+        ("dev", "--C=instrument_coverage", false),
+        ("dev", "-L -C -Cinstrument-coverage", false),
+        (
+            "dev",
+            "-Cinstrument-coverage -L -Cinstrument-coverage=no",
+            false,
+        ),
         (
             "dev",
             "-Cinstrument-coverage -C instrument-coverage=no",
@@ -740,6 +748,49 @@ fn missing_parent_components_do_not_hide_overlapping_storage() {
 }
 
 #[cargo_test]
+fn missing_target_aliases_are_rejected_before_creating_the_checkout() {
+    let donor = git::new("donor", |p| p.file("src/lib.rs", "pub fn value() {}"));
+    let root = paths::root();
+    let probe = tempfile::tempdir_in(&root).unwrap();
+    for (index, (name, other)) in [("Artifacts", "ARTIFACTS"), ("Café", "Cafe\u{301}")]
+        .into_iter()
+        .enumerate()
+    {
+        fs::create_dir(probe.path().join(name)).unwrap();
+        let aliases = probe.path().join(other).is_dir();
+        fs::remove_dir(probe.path().join(name)).unwrap();
+
+        for (relation, donor_suffix, recipient_suffix) in [
+            ("equal", "private", "private"),
+            ("ancestor", "private/child", "private"),
+            ("descendant", "private", "private/child"),
+            ("siblings", "private", "other"),
+        ] {
+            let area = root.join(format!("storage-{index}-{relation}"));
+            let destination = root.join(format!("checkout-{index}-{relation}"));
+            let mut command = donor.cargo("-Zohm-defaults worktree add --detach");
+            command
+                .masquerade_as_nightly_cargo(&["ohm-defaults"])
+                .env("CARGO_TARGET_DIR", area.join(name).join(donor_suffix))
+                .arg(&destination)
+                .arg("--target-dir")
+                .arg(area.join(other).join(recipient_suffix));
+            let overlap = aliases && relation != "siblings";
+            if overlap {
+                command.with_status(101).with_stderr_contains(
+                    "[ERROR] destination target directory overlaps source storage: [..]",
+                );
+            }
+            command.run();
+            assert_eq!(destination.join(".git").is_file(), !overlap);
+            if overlap {
+                assert!(!area.exists());
+            }
+        }
+    }
+}
+
+#[cargo_test]
 fn destination_target_must_be_independent_of_the_donor() {
     let donor = git::new("donor", |p| p.file("src/lib.rs", "pub fn value() {}"));
     let destination = paths::root().join("seeded");
@@ -1423,6 +1474,56 @@ fn dirty_donor_does_not_override_the_requested_commit() {
         donor.read_file("src/main.rs"),
         "fn main() { println!(\"dirty\"); }"
     );
+}
+
+#[cargo_test(
+    nightly,
+    reason = "worktree seeds use checksum freshness and cwd remapping"
+)]
+fn seeded_check_uses_the_recipients_warning_format() {
+    let donor = git::new("donor", |p| {
+        p.file("src/lib.rs", "pub fn call() { let unused = (); }")
+    });
+    seeded_cargo(&donor, "check")
+        .with_stderr_contains("[WARNING] unused variable: `unused`")
+        .run();
+
+    let child = paths::root().join("child");
+    let output = seeded_cargo(&donor, "worktree add -b charlie/child")
+        .arg(&child)
+        .run();
+    seed_was_imported(&output);
+    seeded_cargo(&donor, "check --message-format=short")
+        .cwd(&child)
+        .with_stderr_contains("src/lib.rs:1:21: [WARNING] unused variable: `unused`[..]")
+        .run();
+}
+
+#[cargo_test(
+    nightly,
+    reason = "worktree seeds use checksum freshness and cwd remapping"
+)]
+fn seeded_build_rechecks_competing_module_in_child() {
+    let donor = git::new("donor", |p| {
+        p.file("src/lib.rs", "pub mod data;")
+            .file("src/data.rs", "")
+            .file("src/data/mod.rs", "")
+    });
+    // Only the donor has removed the competing file. All inputs rustc
+    // actually reads are identical to those committed in HEAD.
+    fs::remove_file(donor.root().join("src/data/mod.rs")).unwrap();
+    seeded_cargo(&donor, "build").run();
+
+    let child = paths::root().join("child");
+    let output = seeded_cargo(&donor, "worktree add -b charlie/child")
+        .arg(&child)
+        .run();
+    seed_was_imported(&output);
+    seeded_cargo(&donor, "build")
+        .cwd(&child)
+        .with_status(101)
+        .with_stderr_contains("[..]E0761[..]")
+        .run();
 }
 
 #[cargo_test(
