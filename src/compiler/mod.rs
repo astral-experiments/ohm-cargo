@@ -894,6 +894,12 @@ fn compile<'gctx>(
                     rustc(build_runner, unit, exec, force)?
                 };
                 job.before(work.then(link_targets(build_runner, unit, false)?));
+            } else if build_runner.shares_library_report(unit)
+                && build_runner.is_metadata_only_reused_registry_dependency(unit)
+            {
+                // The check root already emits the diagnostics. Report the metadata
+                // used by its dependents without replaying those diagnostics again.
+                job.before(link_targets(build_runner, unit, true)?);
             } else {
                 let output_options = OutputOptions::for_fresh(build_runner, unit);
                 let manifest = ManifestErrorContext::new(build_runner, unit);
@@ -2510,6 +2516,7 @@ fn rustc(
         }
         state.running(&rustc);
         let timestamp = paths::set_invocation_time(&fingerprint_dir)?;
+        let wrote_sbom = sbom.is_some();
         if let Some(sbom) = sbom {
             for file in sbom_files {
                 tracing::debug!("writing sbom to {}", file.display());
@@ -2724,26 +2731,6 @@ fn rustc(
             }
         }
 
-        if let Some((path, provenance)) = &message_provenance {
-            let mut provenance = provenance.clone();
-            provenance.capture_messages(&cached_output_path)?;
-            paths::write_atomic_no_follow(path, serde_json::to_vec(&provenance)?)?;
-
-            if let Some(readiness_path) = &registry_reuse_readiness_path
-                && let Err(error) = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(readiness_path)
-                && error.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                debug!(
-                    path = %readiness_path.display(),
-                    %error,
-                    "could not record registry build readiness"
-                );
-            }
-        }
-
         if let Some(cache) = &relink_cache {
             let unused_externs = (unused_integration_dependency.is_some()
                 || binary_dependency.is_some()
@@ -2755,8 +2742,9 @@ fn rustc(
             cache.initialize(extern_paths_hash, unused_externs.as_ref())?;
         }
 
+        let mut independent_of_build_paths = false;
         if rustc_dep_info_loc.exists() {
-            let marked = fingerprint::dep_info::translate_dep_info_with_observer(
+            let summary = fingerprint::dep_info::translate_dep_info_with_observer(
                 &rustc_dep_info_loc,
                 &dep_info_loc,
                 &cwd,
@@ -2778,11 +2766,34 @@ fn rustc(
                 ))
             })?;
             if let Some(fp) = &fingerprint {
-                fp.record_native_link_inputs(marked);
+                fp.record_native_link_inputs(summary.recheck_dependent_links);
             }
+            independent_of_build_paths = summary.independent_of_build_paths;
             // This mtime shift allows Cargo to detect if a source file was
             // modified in the middle of the build.
             paths::set_file_time_no_err(dep_info_loc, timestamp);
+        }
+
+        if let Some((path, provenance)) = &message_provenance {
+            let mut provenance = provenance.clone();
+            provenance.independent_of_build_paths =
+                (is_local || wrote_sbom).then_some(independent_of_build_paths);
+            provenance.capture_messages(&cached_output_path)?;
+            paths::write_atomic_no_follow(path, serde_json::to_vec(&provenance)?)?;
+
+            if let Some(readiness_path) = &registry_reuse_readiness_path
+                && let Err(error) = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(readiness_path)
+                && error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                debug!(
+                    path = %readiness_path.display(),
+                    %error,
+                    "could not record registry build readiness"
+                );
+            }
         }
 
         // This mtime shift for .rmeta is a workaround as rustc incremental build
@@ -3054,7 +3065,10 @@ fn link_and_report_outputs(
 ) -> CargoResult<Work> {
     let bcx = build_runner.bcx;
     let outputs = build_runner.outputs(unit)?;
-    if !bcx.build_config.emit_json() && outputs.iter().all(|output| output.hardlink.is_none()) {
+    let json_messages = bcx.build_config.emit_json()
+        && !(fresh && build_runner.deferred_dev_deps.already_reported(unit))
+        && !(unit.mode.is_check() && build_runner.shares_library_report(unit));
+    if !json_messages && outputs.iter().all(|output| output.hardlink.is_none()) {
         return Ok(Work::noop());
     }
     let export_dir = build_runner.files().export_dir();
@@ -3078,8 +3092,6 @@ fn link_and_report_outputs(
         && build_runner.is_reused_registry_dependency(unit)
         && !metadata_only_artifact;
     let features = unit.features.iter().map(|s| s.to_string()).collect();
-    let json_messages = bcx.build_config.emit_json()
-        && !(fresh && build_runner.deferred_dev_deps.already_reported(unit));
     let executable = build_runner.get_executable(unit)?;
     let test_output_views = (json_messages
         && unit_mode.is_any_test()
