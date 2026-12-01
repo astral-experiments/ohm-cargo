@@ -7061,6 +7061,15 @@ fn early_native_integration_tests_default_and_fallback() {
     for (case, flags, extra_env, used, fails, overlap, invocations) in [
         ("unused", "", None, false, false, true, 1),
         ("used", "", None, true, false, true, 2),
+        (
+            "sbom",
+            "-Zsbom --config build.sbom=true",
+            None,
+            true,
+            false,
+            true,
+            2,
+        ),
         ("built-library", "", None, true, false, false, 1),
         (
             "missing-proof",
@@ -7120,7 +7129,15 @@ fn early_native_integration_tests_default_and_fallback() {
             )
             .file(
                 "tests/integration.rs",
-                if used {
+                if case == "sbom" {
+                    r#"
+                        #[test]
+                        fn works() {
+                            assert_eq!(app::value(), 7);
+                            assert!(!include_str!(env!("CARGO_SBOM_PATH")).is_empty());
+                        }
+                    "#
+                } else if used {
                     "#[test] fn works() { assert_eq!(app::value(), 7); }"
                 } else {
                     "#[test] fn works() { assert_eq!(2 + 2, 4); }"
@@ -7138,7 +7155,7 @@ fn early_native_integration_tests_default_and_fallback() {
                 .run();
         }
         let mut command = p.cargo(&format!(
-            "-Zohm-defaults -Zheadstart -Zsection-timings test --test integration -j{jobs} {flags}"
+            "-Zohm-defaults -Zheadstart -Zsection-timings {flags} test --test integration -j{jobs}"
         ));
         if case == "denied-warning" {
             command.arg("--config").arg(r#"build.warnings="deny""#);
@@ -7149,6 +7166,7 @@ fn early_native_integration_tests_default_and_fallback() {
                 "headstart",
                 "ohm-early-tests",
                 "section-timings",
+                "sbom",
             ])
             .env("RUSTC_WRAPPER", &wrapper)
             .env("RELINK_WRAPPER_LOG", &log)
@@ -7240,6 +7258,7 @@ fn early_native_integration_tests_warm_evidence_and_fallback() {
         "stale-executable",
         "opt-out",
         "new-use",
+        "embedded-metadata",
         "current-missing-proof",
         "producer-error",
         "checked-unused",
@@ -7310,6 +7329,8 @@ fn early_native_integration_tests_warm_evidence_and_fallback() {
             "src/lib.rs",
             if case == "producer-error" {
                 "compile_error!(\"intentional warm producer failure\");"
+            } else if case == "embedded-metadata" {
+                "pub const ADDED: u8 = 9;"
             } else {
                 "pub fn value() -> u32 { 9 }"
             },
@@ -7326,6 +7347,11 @@ fn early_native_integration_tests_warm_evidence_and_fallback() {
                     | "checked-then-unused"
             ) {
                 "#[test] fn works() { assert_eq!(app::value(), 9); }"
+            } else if case == "embedded-metadata" {
+                r#"#[test] fn works() {
+                    let bytes = include_bytes!(env!("APP_METADATA"));
+                    assert!(bytes[..] == std::fs::read(env!("APP_METADATA")).unwrap()[..]);
+                }"#
             } else {
                 "#[test] fn works() { assert_eq!(3 + 3, 6); }"
             },
@@ -7356,6 +7382,7 @@ fn early_native_integration_tests_warm_evidence_and_fallback() {
             case,
             "unused"
                 | "new-use"
+                | "embedded-metadata"
                 | "current-missing-proof"
                 | "producer-error"
                 | "checked-unused"
@@ -7365,6 +7392,7 @@ fn early_native_integration_tests_warm_evidence_and_fallback() {
         let retry = matches!(
             case,
             "new-use"
+                | "embedded-metadata"
                 | "current-missing-proof"
                 | "checked-missing-proof"
                 | "checked-other-features"
@@ -7388,6 +7416,14 @@ fn early_native_integration_tests_warm_evidence_and_fallback() {
         }
         if case == "opt-out" {
             command.arg("-Zohm-early-tests=no");
+        }
+        if case == "embedded-metadata" {
+            let metadata = p
+                .glob("target/debug/build/app/*/out/libapp-*.rmeta")
+                .map(Result::unwrap)
+                .next()
+                .expect("package library metadata");
+            command.env("APP_METADATA", metadata);
         }
         if case == "current-missing-proof" {
             command.env("EARLY_TEST_MISSING_PROOF", "1");
