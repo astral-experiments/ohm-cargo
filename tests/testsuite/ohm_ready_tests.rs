@@ -475,8 +475,6 @@ impl TerminalSession {
             cursor: 0,
         };
         terminal.expect("READY-SHELL> ");
-        terminal.send(b"set -b\n");
-        terminal.expect("READY-SHELL> ");
         // The master reports the terminal foreground group, not our test runner's.
         assert_eq!(
             unsafe { libc::tcgetpgrp(terminal.master.as_raw_fd()) },
@@ -549,12 +547,6 @@ impl TerminalSession {
             if let Some(index) = self.output[self.cursor..].find(text) {
                 self.cursor += index + text.len();
                 return;
-            }
-            if Instant::now() >= deadline {
-                let _ = std::process::Command::new("ps")
-                    .args(["-s", &self.shell.id().to_string(), "-o", "pid,ppid,pgid,tpgid,stat,wchan:24,comm"])
-                    .status();
-                eprintln!("waiting for {text:?} after byte {}", self.cursor);
             }
             assert!(
                 Instant::now() < deadline,
@@ -647,13 +639,12 @@ fn terminal_input_job_control_and_opt_out() {
         let pipeline = (*case == "pipeline").then_some(
             r#"| sh -c 'while [ ! -f "$READY_CONTROL/active" ]; do sleep 0.01; done; IFS= read -r input </dev/tty; printf "%s\n" "$input" > "$READY_CONTROL/input-tmp"; mv "$READY_CONTROL/input-tmp" "$READY_CONTROL/input"; cat'"#,
         );
-        let synchronous = job_control && std::env::var_os("OHM_TEST_SHELL_WAIT").is_some();
-        let pipeline = if synchronous {
-            Some(r#"; first=$?; bg %+; bg_status=$?; wait %+; second=$?; printf '\nREADY-STOPS=%s,%s,%s\n' "$first" "$bg_status" "$second"; fg %+"#)
-        } else {
-            pipeline
-        };
-        terminal.start(&mut cmd, pipeline);
+        // Keep job control in the same shell command. Waiting on the job gives us
+        // both stop statuses without racing Bash's asynchronous notifications.
+        let resume = job_control.then_some(
+            r#"; first=$?; bg %+; bg_status=$?; wait %+; second=$?; printf '\nREADY-STOPS=%s,%s,%s\n' "$first" "$bg_status" "$second"; fg %+"#,
+        );
+        terminal.start(&mut cmd, resume.or(pipeline));
         terminal.marker("active");
         assert_run(&p, if enabled { "during" } else { "after" });
         if *case == "job-control-finished-build" {
@@ -662,27 +653,13 @@ fn terminal_input_job_control_and_opt_out() {
         }
         if job_control {
             terminal.send(b"\x1a"); // Real terminal Ctrl-Z, not kill(Cargo, ...).
-            if synchronous {
-                let stop = 128 + libc::SIGSTOP;
-                terminal.expect(&format!("READY-STOPS={stop},0,{stop}\r\n"));
-                assert!(!p.root().join("control/input").exists());
-            } else {
-                terminal.expect("Stopped");
-                terminal.expect("READY-SHELL> ");
-                terminal.send(b"bg\n");
-                terminal.expect("Stopped");
-                assert!(!p.root().join("control/input").exists());
-                terminal.send(b"fg\n");
-            }
+            let stopped = 128 + libc::SIGSTOP;
+            terminal.expect(&format!("READY-STOPS={stopped},0,{stopped}\r\n"));
+            assert!(!p.root().join("control/input").exists());
         }
         terminal.send(b"hello\n");
         terminal.marker("input");
         fs::write(p.root().join("control/release-build"), "yes").unwrap();
-        if job_control && !synchronous {
-            // `fg` is a new shell command, so report its status explicitly.
-            terminal.expect("READY-SHELL> ");
-            terminal.send(b"printf '\\nREADY-STATUS=%s\\n' \"$?\"\n");
-        }
         terminal.finish(0);
         assert_run(&p, if enabled { "during" } else { "after" });
         assert!(p.root().join("control/z-ran").exists());

@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   compare-pty:
-    name: Compare terminal job control on Linux
+    name: Test terminal job control on Linux
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -20,31 +20,21 @@ jobs:
         run: |
           echo "CARGO_TARGET_DIR=$RUNNER_TEMP/cargo-tests" >> "$GITHUB_ENV"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-tests"
-          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --component rustfmt
           cargo +"$RUST_VERSION" test -p cargo --test testsuite --no-run
-      - name: Exercise real terminal foreground and background transitions
+      - name: Check terminal and cancellation cases
         run: |
           set -euo pipefail
-          export RUSTUP_TOOLCHAIN="$RUST_VERSION"
-          rustc --version
-          original=0
-          revised=0
+          cargo +"$RUST_VERSION" fmt --all --check
+          cargo +"$RUST_VERSION" test -p cargo --test testsuite ohm_ready_tests:: -- --test-threads=2
           for run in $(seq 1 36); do
-            modes="original revised"
-            if (( run % 2 == 0 )); then modes="revised original"; fi
-            for mode in $modes; do
-              unset OHM_TEST_SHELL_WAIT
-              if [ "$mode" = revised ]; then export OHM_TEST_SHELL_WAIT=1; fi
-              log="$RUNNER_TEMP/cargo-pty-$run-$mode.log"
-              if cargo +"$RUST_VERSION" test -p cargo --test testsuite ohm_ready_tests::terminal_ -- --test-threads=2 --nocapture >"$log" 2>&1 && grep -q 'test result: ok. 2 passed' "$log"; then
-                echo "pass $run $mode"
-              else
-                echo "fail $run $mode"
-                tail -75 "$log"
-                if [ "$mode" = revised ]; then revised=$((revised+1)); else original=$((original+1)); fi
-                if (( revised > 3 || original > 6 )); then exit 1; fi
-              fi
-            done
+            log="$RUNNER_TEMP/cargo-pty-$run.log"
+            if cargo +"$RUST_VERSION" test -p cargo --test testsuite ohm_ready_tests::terminal_ -- --test-threads=2 >"$log" 2>&1 && grep -q 'test result: ok. 2 passed' "$log"; then
+              echo "pass $run"
+            else
+              tail -80 "$log"
+              exit 1
+            fi
           done
-          echo "Failed pairs out of 36 per variant. Original $original, revised $revised"
-          test "$revised" = 0
+      - name: Check Cargo with Clippy
+        run: cargo +"$RUST_VERSION" clippy --workspace --all-targets --no-deps -- -D warnings

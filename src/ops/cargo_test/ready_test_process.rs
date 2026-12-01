@@ -289,6 +289,34 @@ impl ProcessGroup {
         Ok(true)
     }
 
+    /// Catch a stopped terminal reader even when the relay lost its stop signal
+    /// during a concurrent group resume. Leave exit status to Child::try_wait.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn observe_reader_stop(&self, child: &Child) {
+        let Some(terminal) = &self.terminal else {
+            return;
+        };
+        // SAFETY: wait only for stop events on our own unreaped child. A zeroed
+        // result also handles systems that leave siginfo unchanged on no event.
+        let signal = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                child.id() as _,
+                &mut info,
+                libc::WSTOPPED | libc::WNOHANG,
+            ) != 0
+                || info.si_code != libc::CLD_STOPPED
+            {
+                return;
+            }
+            info.si_status()
+        };
+        if signal == libc::SIGTTIN && terminal.foreground() != self.id {
+            let _ = JOB_CONTROL.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+
     pub(super) fn cancel(&self) {
         #[cfg(unix)]
         if self.id > 0 {

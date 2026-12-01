@@ -243,6 +243,8 @@ struct ActiveTest {
 impl ActiveTest {
     fn try_wait(&mut self) -> CargoResult<Option<ExitStatus>> {
         let Some(status) = self.child.try_wait()? else {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            self.group.observe_reader_stop(&self.child);
             return Ok(None);
         };
         Ok(self.group.finish()?.then_some(status))
