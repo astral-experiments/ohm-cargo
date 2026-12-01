@@ -40,7 +40,7 @@ use crate::util::Unhashed;
 use crate::util::interning::InternedString;
 use crate::workspace::dependency::{Artifact, ArtifactKind, ArtifactTarget, DepKind};
 use crate::workspace::features::OhmProcMacroTrust;
-use crate::workspace::profiles::{Profile, Profiles, UnitFor};
+use crate::workspace::profiles::{Profile, ProfileRoot, Profiles, UnitFor};
 use crate::workspace::{
     Dependency, Feature, Package, PackageId, PackageSet, SourceId, Target, TargetKind, Workspace,
 };
@@ -53,6 +53,9 @@ struct State<'a, 'gctx> {
     gctx: &'gctx GlobalContext,
     /// Stores the result of building the [`UnitGraph`].
     unit_dependencies: UnitGraph,
+    /// Explicit roots retain their requested mode, including when another
+    /// target depends on them through an implicit own-library edge.
+    root_units: HashSet<Unit>,
     package_set: &'a PackageSet<'gctx>,
     usr_resolve: &'a Resolve,
     usr_features: &'a ResolvedFeatures,
@@ -89,7 +92,15 @@ struct State<'a, 'gctx> {
 
     /// Whether the dependencies actually compiled for a registry unit form an
     /// immutable closure for its active platform, features, and target kind.
-    immutable_registry_closures: RefCell<HashMap<(Unit, bool), bool>>,
+    immutable_registry_closures: RefCell<HashMap<(Unit, MacroRuntime), bool>>,
+}
+
+/// The trust boundary for code linked into a procedural macro.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum MacroRuntime {
+    None,
+    Registry,
+    Workspace,
 }
 
 /// A boolean-like to indicate if a `Unit` is an artifact or not.
@@ -124,12 +135,12 @@ pub fn build_unit_dependencies<'a, 'gctx>(
     interner: &'a UnitInterner,
     reuse_built_registry_dependencies: bool,
     rejected_built_registry_packages: &HashSet<PackageId>,
-) -> CargoResult<UnitGraph> {
+) -> CargoResult<(UnitGraph, HashMap<Unit, Unit>)> {
     if roots.is_empty() {
         // If -Zbuild-std, don't attach units if there is nothing to build.
         // Otherwise, other parts of the code may be confused by seeing units
         // in the dep graph without a root.
-        return Ok(HashMap::default());
+        return Ok((HashMap::default(), HashMap::default()));
     }
     let (std_resolve, std_features) = match std_resolve {
         Some((r, f)) => (Some(r), Some(f)),
@@ -139,6 +150,7 @@ pub fn build_unit_dependencies<'a, 'gctx>(
         ws,
         gctx: ws.gctx(),
         unit_dependencies: HashMap::default(),
+        root_units: roots.iter().cloned().collect(),
         package_set,
         usr_resolve: resolve,
         usr_features: features,
@@ -160,6 +172,13 @@ pub fn build_unit_dependencies<'a, 'gctx>(
     let std_unit_deps = calc_deps_of_std(&mut state, std_roots)?;
 
     deps_of_roots(roots, &mut state)?;
+    let mut test_check_candidates = HashMap::default();
+    for root in roots {
+        if let Some(candidate) = state.native_test_check_candidate(root) {
+            deps_of_roots(std::slice::from_ref(&candidate), &mut state)?;
+            test_check_candidates.insert(root.clone(), candidate);
+        }
+    }
     super::links::validate_links(state.resolve(), &state.unit_dependencies)?;
     // Hopefully there aren't any links conflicts with the standard library?
 
@@ -198,7 +217,7 @@ pub fn build_unit_dependencies<'a, 'gctx>(
 
     log_unit_deps_graph(ws.gctx(), &state.unit_dependencies);
 
-    Ok(state.unit_dependencies)
+    Ok((state.unit_dependencies, test_check_candidates))
 }
 
 fn log_unit_deps_graph(gctx: &GlobalContext, graph: &UnitGraph) {
@@ -807,17 +826,36 @@ fn maybe_lib(
         .map(|t| {
             let mode = check_or_build_mode(unit.mode, t);
             let dep_unit_for = unit_for.with_dependency(unit, t, unit_for.root_compile_kind());
-            new_unit_dep(
-                state,
-                unit,
-                &unit.pkg,
-                t,
-                None,
-                dep_unit_for,
-                unit.kind.for_target(t),
-                mode,
-                IS_NO_ARTIFACT_DEP,
-            )
+            let new_dep = |mode| {
+                new_unit_dep(
+                    state,
+                    unit,
+                    &unit.pkg,
+                    t,
+                    None,
+                    dep_unit_for,
+                    unit.kind.for_target(t),
+                    mode,
+                    IS_NO_ARTIFACT_DEP,
+                )
+            };
+            let dep = new_dep(mode)?;
+            // This implicit dependency follows the same reuse rules as a
+            // library dependency declared in the manifest. If the library is
+            // also a check root, share that unit to avoid duplicate diagnostics.
+            if mode.is_check()
+                && !state.root_units.contains(&dep.unit)
+                && state.can_reuse_built_registry_dependency(
+                    unit,
+                    unit.pkg.package_id(),
+                    t,
+                    dep_unit_for,
+                )
+            {
+                new_dep(CompileMode::Build)
+            } else {
+                Ok(dep)
+            }
         })
         .transpose()
 }
@@ -1123,6 +1161,66 @@ fn connect_run_custom_build_deps(state: &mut State<'_, '_>) {
 }
 
 impl<'a, 'gctx> State<'a, 'gctx> {
+    /// Adds a native test only for validation, never as a job to execute.
+    /// Its complete graph preserves the original native fingerprint, including
+    /// package binaries that an ordinary integration-test check does not build.
+    fn native_test_check_candidate(&self, unit: &Unit) -> Option<Unit> {
+        if !self.reuse_built_registry_dependencies
+            || !matches!(self.intent, UserIntent::Check { .. })
+            || unit.mode != (CompileMode::Check { test: true })
+            || !unit.target.is_test()
+            || !unit.target.harness()
+            || !self.ws.is_member(&unit.pkg)
+            || unit.profile.root != ProfileRoot::Debug
+            || !matches!(
+                unit.profile.lto,
+                crate::workspace::profiles::Lto::Bool(false) | crate::workspace::profiles::Lto::Off
+            )
+            || unit.profile.codegen_backend.is_some()
+            || self.std_resolve.is_some()
+            || self.gctx.cli_unstable().bindeps
+            || self.target_data.rustc.wrapper.is_some()
+            || self.target_data.rustc.workspace_wrapper.is_some()
+            || !*self.trusted_registry_reuse_compiler.get_or_init(|| {
+                self.compiler_has_safe_loader_environment()
+                    && !self.compiler_has_observable_logging()
+                    && self.compiler_has_verified_toolchain_identity()
+            })
+            || self.unit_dependencies[unit]
+                .iter()
+                .any(|dependency| dependency.unit.mode.is_check())
+        {
+            return None;
+        }
+        let candidate = self.interner.intern(
+            &unit.pkg,
+            &unit.target,
+            unit.profile.clone(),
+            unit.kind,
+            CompileMode::Test,
+            unit.features.clone(),
+            unit.rustflags.clone(),
+            unit.rustdocflags.clone(),
+            unit.links_overrides.clone(),
+            unit.is_std,
+            unit.dep_hash,
+            unit.artifact,
+            unit.artifact_target_for_features,
+            unit.skip_non_compile_time_dep,
+        );
+        self.unit_dependencies[unit]
+            .iter()
+            .all(|dependency| {
+                self.registry_closure_is_immutable(
+                    &dependency.unit,
+                    dependency.unit_for,
+                    MacroRuntime::None,
+                    &mut HashSet::default(),
+                )
+            })
+            .then_some(candidate)
+    }
+
     /// Tentatively uses build mode for an immutable registry closure or an
     /// owned workspace member. Once all unit hashes and layouts are known,
     /// `BuildRunner` validates the exact existing artifacts and their complete
@@ -1174,7 +1272,7 @@ impl<'a, 'gctx> State<'a, 'gctx> {
         self.registry_closure_is_immutable(
             &dependency.unit,
             unit_for,
-            false,
+            MacroRuntime::None,
             &mut HashSet::default(),
         )
     }
@@ -1239,11 +1337,12 @@ impl<'a, 'gctx> State<'a, 'gctx> {
         &self,
         unit: &Unit,
         unit_for: UnitFor,
-        audited_macro_runtime: bool,
-        visiting: &mut HashSet<(Unit, bool)>,
+        macro_runtime: MacroRuntime,
+        visiting: &mut HashSet<(Unit, MacroRuntime)>,
     ) -> bool {
         let package_id = unit.pkg.package_id();
-        let effective_source_id = if package_id.source_id().is_remote_registry() {
+        let registry_source = package_id.source_id().is_remote_registry();
+        let effective_source_id = if registry_source {
             let Some(effective_source_id) = self
                 .package_set
                 .sources()
@@ -1265,26 +1364,42 @@ impl<'a, 'gctx> State<'a, 'gctx> {
         } else {
             // Workspace sources can change, so they are eligible only when their
             // exact build fingerprint is revalidated under the workspace lock.
-            // Local build scripts and procedural macros may observe untracked
-            // inputs, and arbitrary path dependencies are outside that lock.
+            // Build scripts outside macro execution are eligible when their saved
+            // execution fingerprints are also fresh. The `all` macro trust policy
+            // trusts owned ordinary libraries executing inside a workspace macro,
+            // but cannot widen the trust boundary of a registry macro.
+            let local_build_script =
+                unit.target.is_custom_build() && macro_runtime == MacroRuntime::None;
             if !self.ws.is_member_id(package_id)
-                || !unit.target.is_lib()
-                || unit.target.for_host()
-                || audited_macro_runtime
+                || (!unit.target.is_lib() && !local_build_script)
+                || macro_runtime == MacroRuntime::Registry
+                || (unit.target.for_host()
+                    && !local_build_script
+                    && !(unit.target.proc_macro()
+                        && self.gctx.cli_unstable().ohm_proc_macro_trust == OhmProcMacroTrust::All))
             {
                 return false;
             }
             package_id.source_id()
         };
 
-        let audited_macro_runtime = audited_macro_runtime || unit.pkg.proc_macro();
-        if audited_macro_runtime
+        let macro_runtime = if unit.pkg.proc_macro() {
+            if registry_source {
+                MacroRuntime::Registry
+            } else {
+                MacroRuntime::Workspace
+            }
+        } else {
+            macro_runtime
+        };
+        if registry_source
+            && macro_runtime != MacroRuntime::None
             && !is_canonical_crates_io_source(package_id.source_id(), effective_source_id)
         {
             return false;
         }
 
-        let cache_key = (unit.clone(), audited_macro_runtime);
+        let cache_key = (unit.clone(), macro_runtime);
         if let Some(immutable) = self.immutable_registry_closures.borrow().get(&cache_key) {
             return *immutable;
         }
@@ -1295,17 +1410,19 @@ impl<'a, 'gctx> State<'a, 'gctx> {
         // Stable procedural macros can inspect arbitrary environment variables
         // and external files without recording either in rustc dependency
         // information. By default, reusing their expanded consumers requires an
-        // explicitly audited, immutable producer. The existing explicit `all`
-        // policy also accepts authenticated crates.io macros, but is potentially
-        // unsound. Other macro closures must run the ordinary check compiler
+        // explicitly audited, immutable producer. The explicit `all` policy also
+        // accepts authenticated crates.io and workspace macros, but is potentially
+        // unsound. Untrusted macro closures must run the ordinary check compiler
         // regardless of their existing artifacts.
         // A macro's ordinary library dependencies execute inside its compiler
         // process too. Authenticating only the macro package would let an
         // alternate registry or newer semver-compatible helper introduce
         // untracked environment and filesystem reads into that same process.
-        let trusted_runtime = if unit.pkg.proc_macro() {
+        let trusted_runtime = if !registry_source {
+            true
+        } else if unit.pkg.proc_macro() {
             self.proc_macro_is_audited(unit)
-        } else if audited_macro_runtime {
+        } else if macro_runtime != MacroRuntime::None {
             self.proc_macro_runtime_dependency_is_audited(unit, effective_source_id)
         } else {
             true
@@ -1314,7 +1431,7 @@ impl<'a, 'gctx> State<'a, 'gctx> {
             && self.active_registry_dependencies_are_immutable(
                 unit,
                 unit_for,
-                audited_macro_runtime,
+                macro_runtime,
                 visiting,
             );
 
@@ -1375,8 +1492,8 @@ impl<'a, 'gctx> State<'a, 'gctx> {
         &self,
         unit: &Unit,
         unit_for: UnitFor,
-        audited_macro_runtime: bool,
-        visiting: &mut HashSet<(Unit, bool)>,
+        macro_runtime: MacroRuntime,
+        visiting: &mut HashSet<(Unit, MacroRuntime)>,
     ) -> bool {
         if unit.mode.is_run_custom_build() {
             return compute_deps_custom_build(unit, unit_for, self).is_ok_and(|dependencies| {
@@ -1384,7 +1501,7 @@ impl<'a, 'gctx> State<'a, 'gctx> {
                     self.registry_closure_is_immutable(
                         &dependency.unit,
                         dependency.unit_for,
-                        audited_macro_runtime,
+                        macro_runtime,
                         visiting,
                     )
                 })
@@ -1422,7 +1539,7 @@ impl<'a, 'gctx> State<'a, 'gctx> {
             if !self.registry_closure_is_immutable(
                 &dependency.unit,
                 dependency_unit_for,
-                audited_macro_runtime,
+                macro_runtime,
                 visiting,
             ) {
                 return false;
@@ -1438,7 +1555,7 @@ impl<'a, 'gctx> State<'a, 'gctx> {
                 self.registry_closure_is_immutable(
                     &build_script.unit,
                     build_script.unit_for,
-                    audited_macro_runtime,
+                    macro_runtime,
                     visiting,
                 )
             })

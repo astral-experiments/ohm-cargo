@@ -84,6 +84,243 @@ fn ohm_workspace_project() -> Project {
         .build()
 }
 
+fn ohm_own_library_project() -> Project {
+    project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.0.1"))
+        .file("src/lib.rs", "fn unused() {}\npub fn value() -> u32 { 42 }")
+        .file(
+            "src/main.rs",
+            "extern crate foo; fn main() { foo::value(); }",
+        )
+        .file(
+            "tests/integration.rs",
+            "extern crate foo; #[test] fn integration() { assert_eq!(foo::value(), 42); }",
+        )
+        .file(
+            "examples/example.rs",
+            "extern crate foo; fn main() { foo::value(); }",
+        )
+        .file(
+            "benches/bench.rs",
+            "extern crate foo; #[test] fn bench() { assert_eq!(foo::value(), 42); }",
+        )
+        .build()
+}
+
+fn ohm_own_library_cargo(project: &Project, command: &str) -> cargo_test_support::Execs {
+    let mut cargo = project.cargo(&format!("-Zohm-reuse-built-deps {command}"));
+    cargo.masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"]);
+    cargo
+}
+
+fn assert_ohm_reused_library(output: &cargo_test_support::RawOutput, name: &str) {
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let artifact = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| {
+            event["reason"] == "compiler-artifact"
+                && event["target"]["name"] == name
+                && event["target"]["kind"] == serde_json::json!(["lib"])
+        })
+        .expect("library artifact");
+    assert_eq!(
+        artifact["fresh"], true,
+        "library must be reused: {artifact}"
+    );
+    let filenames = artifact["filenames"].as_array().unwrap();
+    assert!(!filenames.is_empty());
+    assert!(
+        filenames
+            .iter()
+            .all(|name| name.as_str().unwrap().ends_with(".rmeta")),
+        "reused libraries must retain check-mode JSON: {artifact}",
+    );
+}
+
+fn assert_ohm_reused_test(output: &cargo_test_support::RawOutput, name: &str) {
+    let artifact = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["reason"] == "compiler-artifact" && event["target"]["name"] == name)
+        .expect("test artifact");
+    assert_eq!(artifact["fresh"], true, "test must be reused: {artifact}");
+    assert_eq!(artifact["executable"], serde_json::Value::Null);
+    let filenames = artifact["filenames"].as_array().unwrap();
+    assert_eq!(filenames.len(), 1);
+    let path = std::path::Path::new(filenames[0].as_str().unwrap());
+    assert_eq!(path.extension().unwrap(), "rmeta");
+    assert_eq!(path.metadata().unwrap().len(), 0);
+}
+
+fn ohm_workspace_macro_project() -> Project {
+    let project = ohm_workspace_project();
+    project.change_file(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"application\", \"local\", \"macro\", \"helper\"]\nresolver = \"2\"\n",
+    );
+    project.change_file(
+        "local/Cargo.toml",
+        &format!(
+            "{}\nworkspace-macro = {{ path = \"../macro\" }}\n",
+            project.read_file("local/Cargo.toml")
+        ),
+    );
+    project.change_file(
+        "local/src/lib.rs",
+        "pub fn value() -> u32 { dependency::value() + workspace_macro::value!() }",
+    );
+    project.change_file(
+        "macro/Cargo.toml",
+        r#"
+            [package]
+            name = "workspace-macro"
+            version = "1.0.0"
+            edition = "2021"
+            [lib]
+            proc-macro = true
+            [dependencies]
+            helper = { path = "../helper" }
+        "#,
+    );
+    project.change_file(
+        "macro/src/lib.rs",
+        "#[proc_macro] pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream { helper::expansion().parse().unwrap() }",
+    );
+    project.change_file("helper/Cargo.toml", &basic_manifest("helper", "1.0.0"));
+    project.change_file(
+        "helper/src/lib.rs",
+        r#"pub fn expansion() -> &'static str { "23u32" }"#,
+    );
+    project
+}
+
+fn ohm_workspace_build_script_project() -> Project {
+    let project = ohm_workspace_project();
+    project.change_file(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"application\", \"local\", \"middle\", \"unrelated\"]\nresolver = \"2\"\n",
+    );
+    project.change_file(
+        "application/Cargo.toml",
+        &format!(
+            "{}\n[dependencies]\nmiddle = {{ path = \"../middle\" }}\nunrelated = {{ path = \"../unrelated\" }}\n",
+            basic_manifest("application", "0.0.1")
+        ),
+    );
+    project.change_file(
+        "application/src/lib.rs",
+        "extern crate middle; extern crate unrelated; pub fn value() -> u32 { middle::value() + unrelated::value() }",
+    );
+    project.change_file(
+        "middle/Cargo.toml",
+        &format!(
+            "{}\n[dependencies]\nlocal = {{ path = \"../local\" }}\n",
+            basic_manifest("middle", "1.0.0")
+        ),
+    );
+    project.change_file(
+        "middle/src/lib.rs",
+        "extern crate local; pub fn value() -> u32 { local::value() }",
+    );
+    project.change_file(
+        "unrelated/Cargo.toml",
+        &basic_manifest("unrelated", "1.0.0"),
+    );
+    project.change_file("unrelated/src/lib.rs", "pub fn value() -> u32 { 23 }");
+    project.change_file(
+        "local/src/lib.rs",
+        "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));",
+    );
+    project.change_file(
+        "local/input.rs",
+        "pub fn value() -> u32 { dependency::value() }",
+    );
+    project.change_file(
+        "local/build.rs",
+        r#"
+            fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                println!("cargo:rerun-if-changed=input.rs");
+                println!("cargo:rerun-if-env-changed=OHM_LOCAL_BUILD_INPUT");
+                let source = std::env::var("OHM_LOCAL_UNTRACKED_INPUT")
+                    .or_else(|_| std::env::var("OHM_LOCAL_BUILD_INPUT"))
+                    .unwrap_or_else(|_| std::fs::read_to_string("input.rs").unwrap());
+                let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(output.join("generated.rs"), source).unwrap();
+            }
+        "#,
+    );
+    project
+}
+
+fn ohm_workspace_build_script_cargo(project: &Project, command: &str) -> cargo_test_support::Execs {
+    let mut cargo = crate::build_dir::shared_registry_cargo(
+        project,
+        &format!("-Zohm-defaults=no -Zohm-reuse-built-deps {command}"),
+    );
+    cargo
+        .masquerade_as_nightly_cargo(&[
+            "ohm-defaults",
+            "ohm-reuse-built-deps",
+            "ohm-shared-registry-cache",
+            "ohm-worktree-seeds",
+        ])
+        .env_remove("CARGO_UNSTABLE_OHM_PROC_MACRO_TRUST")
+        .env_remove("CARGO_UNSTABLE_OHM_NATIVE_TOOL_TRUST")
+        .env_remove("OHM_LOCAL_BUILD_INPUT")
+        .env_remove("OHM_LOCAL_UNTRACKED_INPUT");
+    cargo
+}
+
+fn assert_ohm_metadata_only_check(output: &cargo_test_support::RawOutput, crate_name: &str) {
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    let name = format!("--crate-name {crate_name} ");
+    let commands: Vec<_> = stderr.lines().filter(|line| line.contains(&name)).collect();
+    assert!(
+        !commands.is_empty(),
+        "missing rustc invocation for {crate_name}: {stderr}"
+    );
+    for command in commands {
+        assert!(
+            command
+                .split_ascii_whitespace()
+                .any(|argument| argument == "--emit=dep-info,metadata"),
+            "fallback must check {crate_name} without linking: {command}",
+        );
+    }
+}
+
+fn remove_ohm_run_success(build_directory: &std::path::Path, package: &str) {
+    let markers: Vec<_> = walkdir::WalkDir::new(build_directory)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_name() == "run-build-script-build-script-build")
+        .map(|entry| entry.into_path())
+        .filter(|path| {
+            let directory = path.parent().unwrap();
+            directory
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{package}-"))
+                || directory
+                    .parent()
+                    .and_then(|parent| parent.parent())
+                    .and_then(|parent| parent.file_name())
+                    .is_some_and(|name| name == package)
+        })
+        .collect();
+    assert_eq!(
+        markers.len(),
+        1,
+        "expected one {package} run marker: {markers:?}"
+    );
+    assert!(markers[0].with_extension("json").is_file());
+    std::fs::remove_file(&markers[0]).unwrap();
+}
+
 fn ohm_compiler_supports_defaults() -> bool {
     cargo_test_support::process("rustc")
         .arg("-Zpublic-api-hash")
@@ -1073,7 +1310,7 @@ fn ohm_built_registry_dependency_reuse_is_enabled_by_ohm_defaults() {
         .with_stderr_data(str![[r#"
 [FRESH] dependency v1.0.0
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
-[RUNNING] `rustc -Zpublic-api-hash -Zcache-proc-macros -Zthreads=8 -Zpublic-api-hash=no --crate-name foo [..]`
+[RUNNING] `rustc -Zpublic-api-hash -Zcache-proc-macros -Zthreads=8 -Zpublic-api-hash=no [..]--crate-name foo [..]`
 [FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
 
 "#]])
@@ -1649,6 +1886,633 @@ fn ohm_built_registry_dependency_reuse_preserves_cold_checks() {
 }
 
 #[cargo_test]
+fn ohm_test_target_reuse_preserves_check_artifacts_and_warnings() {
+    let project = ohm_own_library_project();
+    project.change_file(
+        "tests/integration.rs",
+        "extern crate foo; fn unused_test() {} #[test] fn integration() { panic!(\"do not run\"); }",
+    );
+    project.change_file("src/main.rs", "fn unused_binary() {} fn main() {}");
+    ohm_own_library_cargo(&project, "test --no-run --test integration").run();
+
+    for _ in 0..2 {
+        let output = ohm_own_library_cargo(
+            &project,
+            "check --test integration -v --message-format=json",
+        )
+        .run();
+        let events = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let artifact = events
+            .iter()
+            .find(|event| {
+                event["reason"] == "compiler-artifact" && event["target"]["name"] == "integration"
+            })
+            .unwrap();
+        assert_eq!(
+            artifact["fresh"], true,
+            "test compilation must be reused: {artifact}"
+        );
+        assert_eq!(artifact["executable"], serde_json::Value::Null);
+        assert_eq!(artifact["profile"]["test"], true);
+        for filename in artifact["filenames"].as_array().unwrap() {
+            let path = std::path::Path::new(filename.as_str().unwrap());
+            assert_eq!(path.extension().unwrap(), "rmeta");
+            assert_eq!(path.metadata().unwrap().len(), 0);
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["target"]["kind"] == serde_json::json!(["bin"]))
+        );
+        assert!(
+            std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .contains("function `unused_test` is never used")
+        );
+        assert!(
+            !std::str::from_utf8(&output.stderr)
+                .unwrap()
+                .contains("--crate-name integration")
+        );
+        assert_ohm_reused_library(&output, "foo");
+    }
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_with_defaults() {
+    if !ohm_compiler_supports_defaults() {
+        return;
+    }
+
+    let project = ohm_own_library_project();
+    for flags in [
+        None,
+        Some("--emit=asm"),
+        Some("-Zthreads=8"),
+        Some("-Zohm-early-metadata"),
+    ] {
+        for command in [
+            "test --no-run --test integration",
+            "check --test integration -v --message-format=json",
+        ] {
+            let mut cargo = project.cargo(command);
+            cargo
+                .masquerade_as_nightly_cargo(&["ohm-defaults"])
+                .env("__CARGO_OHM_DEFAULTS", "yes");
+            if let Some(flags) = flags {
+                cargo.env("RUSTFLAGS", flags);
+            }
+            let output = cargo.run();
+            if command.starts_with("check") {
+                if flags.is_none() {
+                    assert_ohm_reused_test(&output, "integration");
+                } else {
+                    // Explicit flags must survive removal of Cargo's defaults,
+                    // even when their text matches an automatically added flag.
+                    assert_ohm_metadata_only_check(&output, "integration");
+                }
+            }
+        }
+    }
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_preserves_requested_compiler_outputs() {
+    let project = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.0.1"))
+        .file("tests/integration.rs", "#[test] fn integration() {}")
+        .build();
+
+    for (flags, extension) in [
+        ("--emit=asm", "s"),
+        ("--emit asm", "s"),
+        ("--emit=llvm-ir", "ll"),
+        ("--emit llvm-ir", "ll"),
+    ] {
+        ohm_own_library_cargo(&project, "test --no-run --test integration")
+            .env("RUSTFLAGS", flags)
+            .run();
+        let output =
+            ohm_own_library_cargo(&project, "check --test integration --message-format=json")
+                .env("RUSTFLAGS", flags)
+                .run();
+        let artifact = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| event["reason"] == "compiler-artifact")
+            .unwrap();
+        assert_eq!(artifact["fresh"], false, "{flags} must run the compiler");
+        let metadata = std::path::Path::new(artifact["filenames"][0].as_str().unwrap());
+        let stem = metadata
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("lib")
+            .unwrap();
+        assert!(
+            metadata
+                .parent()
+                .unwrap()
+                .join(format!("{stem}.{extension}"))
+                .is_file(),
+            "the check must produce its own requested output for {flags}",
+        );
+    }
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_rechecks_changed_inputs() {
+    for changed in ["source", "environment", "features", "profile", "rustflags"] {
+        let project = ohm_own_library_project();
+        project.change_file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[features]\nchanged = []\n[profile.test]\ndebug-assertions = {}\n",
+                project.read_file("Cargo.toml"),
+                changed != "profile",
+            ),
+        );
+        project.change_file("tests/integration.rs", if changed == "profile" {
+            "#[cfg(debug_assertions)] compile_error!(\"test profile changed\"); #[test] fn integration() {}"
+        } else {
+            "#[cfg(any(feature = \"changed\", test_changed))] compile_error!(\"test configuration changed\"); const _: [(); 1] = [(); env!(\"OHM_TEST_REUSE_INPUT\").len()]; #[test] fn integration() {}"
+        });
+        ohm_own_library_cargo(&project, "test --no-run --test integration")
+            .env("OHM_TEST_REUSE_INPUT", "a")
+            .run();
+        if changed == "source" {
+            project.change_file(
+                "tests/integration.rs",
+                "compile_error!(\"test source changed\");",
+            );
+        }
+        let command = if changed == "features" {
+            "check --test integration --features changed -v"
+        } else {
+            "check --test integration -v"
+        };
+        let mut check = ohm_own_library_cargo(&project, command);
+        check.env(
+            "OHM_TEST_REUSE_INPUT",
+            if changed == "environment" {
+                "changed"
+            } else {
+                "a"
+            },
+        );
+        if changed == "rustflags" {
+            check.env("RUSTFLAGS", "--cfg test_changed");
+        }
+        let expected = match changed {
+            "source" => "[ERROR] test source changed",
+            "environment" => "error[E0308]: mismatched types",
+            "profile" => "[ERROR] test profile changed",
+            _ => "[ERROR] test configuration changed",
+        };
+        let output = check.with_status(101).with_stderr_contains(expected).run();
+        assert_ohm_metadata_only_check(&output, "integration");
+    }
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_requires_native_outputs_and_diagnostics() {
+    for missing in ["executable", "provenance", "messages", "corrupt-messages"] {
+        let project = ohm_own_library_project();
+        project.change_file(
+            "tests/integration.rs",
+            "fn unused_test() {} #[test] fn integration() {}",
+        );
+        let native = ohm_own_library_cargo(
+            &project,
+            "test --no-run --test integration --message-format=json",
+        )
+        .run();
+        let path = if missing == "executable" {
+            std::str::from_utf8(&native.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|event| {
+                    event["target"]["name"] == "integration"
+                        && event["reason"] == "compiler-artifact"
+                })
+                .unwrap()["executable"]
+                .as_str()
+                .unwrap()
+                .into()
+        } else {
+            let prefix = if missing == "provenance" {
+                "ohm-message-provenance-"
+            } else {
+                "output-"
+            };
+            let files = project
+                .glob(&format!(
+                    "target/debug/build/foo/*/fingerprint/{prefix}test-integration-test-integration"
+                ))
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            assert_eq!(files.len(), 1);
+            files[0].clone()
+        };
+        if missing == "corrupt-messages" {
+            std::fs::write(path, "altered diagnostics\n").unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+        let output = ohm_own_library_cargo(
+            &project,
+            "check --test integration -v --message-format=json",
+        )
+        .run();
+        assert_ohm_metadata_only_check(&output, "integration");
+        assert_ohm_reused_library(&output, "foo");
+    }
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_respects_opt_out_and_wrappers() {
+    for setting in ["opt-out", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
+        let project = ohm_own_library_project();
+        ohm_own_library_cargo(&project, "test --no-run --test integration").run();
+        let reused =
+            ohm_own_library_cargo(&project, "check --test integration --message-format=json").run();
+        assert_ohm_reused_test(&reused, "integration");
+        let output = if setting == "opt-out" {
+            project
+                .cargo("-Zohm-defaults=no check --test integration -v")
+                .masquerade_as_nightly_cargo(&["ohm-defaults"])
+                .run()
+        } else {
+            ohm_own_library_cargo(&project, "check --test integration -v")
+                .env(setting, tools::echo_wrapper())
+                .run()
+        };
+        assert_ohm_metadata_only_check(&output, "integration");
+    }
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_respects_direct_macro_trust() {
+    let project = project()
+        .file("Cargo.toml", &format!("{}\n[workspace]\nmembers = [\"mac\"]\n[dev-dependencies]\nmac = {{ path = \"mac\" }}\n", basic_manifest("foo", "0.0.1")))
+        .file("tests/integration.rs", "extern crate mac; #[test] fn integration() { mac::value!(); }")
+        .file("mac/Cargo.toml", &format!("{}\n[lib]\nproc-macro = true\n", basic_manifest("mac", "0.0.1")))
+        .file("mac/src/lib.rs", r#"
+            extern crate proc_macro;
+            #[proc_macro]
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                if std::env::var_os("OHM_TEST_MACRO_INPUT").is_some() {
+                    "compile_error!(\"macro input changed\")"
+                } else { "()" }.parse().unwrap()
+            }
+        "#).build();
+    let flags = &["ohm-reuse-built-deps", "ohm-proc-macro-trust"];
+    project
+        .cargo("-Zohm-reuse-built-deps -Zohm-proc-macro-trust=all test --no-run --test integration")
+        .masquerade_as_nightly_cargo(flags)
+        .env_remove("OHM_TEST_MACRO_INPUT")
+        .run();
+    let reused = project.cargo("-Zohm-reuse-built-deps -Zohm-proc-macro-trust=all check --test integration --message-format=json")
+        .masquerade_as_nightly_cargo(flags).env_remove("OHM_TEST_MACRO_INPUT").run();
+    assert_ohm_reused_test(&reused, "integration");
+    let output = project
+        .cargo("-Zohm-reuse-built-deps -Zohm-proc-macro-trust=audited check --test integration -v")
+        .masquerade_as_nightly_cargo(flags)
+        .env("OHM_TEST_MACRO_INPUT", "changed")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] macro input changed")
+        .run();
+    assert_ohm_metadata_only_check(&output, "integration");
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_revalidates_direct_build_scripts() {
+    for changed in ["file", "environment"] {
+        let project = project()
+            .file("Cargo.toml", &basic_manifest("foo", "0.0.1"))
+            .file("input", "a")
+            .file("build.rs", r#"
+                fn main() {
+                    println!("cargo:rerun-if-changed=input");
+                    println!("cargo:rerun-if-env-changed=OHM_TEST_SCRIPT_INPUT");
+                    let value = std::env::var("OHM_TEST_SCRIPT_INPUT")
+                        .unwrap_or_else(|_| std::fs::read_to_string("input").unwrap());
+                    println!("cargo:rustc-env=OHM_GENERATED={value}");
+                }
+            "#)
+            .file("tests/integration.rs", "const _: [(); 1] = [(); env!(\"OHM_GENERATED\").len()]; #[test] fn integration() {}")
+            .build();
+        ohm_own_library_cargo(&project, "test --no-run --test integration")
+            .env_remove("OHM_TEST_SCRIPT_INPUT")
+            .run();
+        let reused =
+            ohm_own_library_cargo(&project, "check --test integration --message-format=json")
+                .env_remove("OHM_TEST_SCRIPT_INPUT")
+                .run();
+        assert_ohm_reused_test(&reused, "integration");
+        if changed == "file" {
+            project.change_file("input", "changed");
+        }
+        let mut check = ohm_own_library_cargo(&project, "check --test integration -v");
+        check.env_remove("OHM_TEST_SCRIPT_INPUT");
+        if changed == "environment" {
+            check.env("OHM_TEST_SCRIPT_INPUT", "changed");
+        }
+        let output = check
+            .with_status(101)
+            .with_stderr_contains("error[E0308]: mismatched types")
+            .run();
+        assert_ohm_metadata_only_check(&output, "integration");
+    }
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_keeps_independent_targets_reusable() {
+    let project = ohm_own_library_project();
+    ohm_own_library_cargo(&project, "test --no-run --test integration").run();
+    project.change_file(
+        "tests/broken.rs",
+        "compile_error!(\"new test must be checked\");",
+    );
+    let output = ohm_own_library_cargo(
+        &project,
+        "check --test integration --test broken --keep-going -v --message-format=json",
+    )
+    .with_stdout_contains("[..]new test must be checked[..]")
+    .with_status(101)
+    .run();
+    assert_ohm_reused_test(&output, "integration");
+    assert_ohm_metadata_only_check(&output, "broken");
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_does_not_build_package_binaries() {
+    let project = ohm_own_library_project();
+    ohm_own_library_cargo(&project, "test --no-run --test integration").run();
+    project.change_file("src/main.rs", "compile_error!(\"unrequested binary\");");
+    ohm_own_library_cargo(&project, "check --test integration -v")
+        .with_stderr_does_not_contain("unrequested binary")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_test_target_reuse_does_not_revive_old_check_fingerprints() {
+    let project = ohm_own_library_project();
+    ohm_own_library_cargo(&project, "test --no-run --test integration").run();
+    let provenance = project.glob("target/debug/build/foo/*/fingerprint/ohm-message-provenance-test-integration-test-integration")
+        .next().unwrap().unwrap();
+    let proof = std::fs::read(&provenance).unwrap();
+    std::fs::remove_file(&provenance).unwrap();
+    let checked =
+        ohm_own_library_cargo(&project, "check --test integration --message-format=json").run();
+    let metadata = std::str::from_utf8(&checked.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| {
+            event["reason"] == "compiler-artifact" && event["target"]["name"] == "integration"
+        })
+        .unwrap()["filenames"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(&provenance, proof).unwrap();
+    std::fs::remove_file(metadata).unwrap();
+    let reused =
+        ohm_own_library_cargo(&project, "check --test integration --message-format=json").run();
+    assert_ohm_reused_test(&reused, "integration");
+    std::fs::remove_file(provenance).unwrap();
+    let output = ohm_own_library_cargo(&project, "check --test integration -v").run();
+    assert_ohm_metadata_only_check(&output, "integration");
+}
+
+#[cargo_test(nightly, reason = "uses compiler path remapping and checksum tracking")]
+fn ohm_test_target_reuse_with_shared_build_directories() {
+    let project = ohm_own_library_project();
+    let flags = &[
+        "ohm-reuse-built-deps",
+        "build-dir-new-layout",
+        "fine-grain-locking",
+        "ohm-shared-registry-cache",
+        "ohm-worktree-seeds",
+    ];
+    let prefix = "-Zohm-reuse-built-deps -Zbuild-dir-new-layout -Zfine-grain-locking -Zohm-shared-registry-cache -Zohm-worktree-seeds";
+    project
+        .cargo(&format!("{prefix} test --no-run --test integration"))
+        .masquerade_as_nightly_cargo(flags)
+        .env("CARGO_BUILD_BUILD_DIR", project.root().join("build"))
+        .run();
+    let output = project
+        .cargo(&format!(
+            "{prefix} check --test integration -v --message-format=json"
+        ))
+        .masquerade_as_nightly_cargo(flags)
+        .env("CARGO_BUILD_BUILD_DIR", project.root().join("build"))
+        .run();
+    assert_ohm_reused_test(&output, "integration");
+    assert_ohm_reused_library(&output, "foo");
+}
+
+#[cargo_test]
+fn ohm_own_library_reuse_preserves_checked_targets_and_warnings() {
+    let project = ohm_own_library_project();
+    ohm_own_library_cargo(&project, "test --no-run --test integration").run();
+
+    for target in [
+        "--test integration",
+        "--bin foo",
+        "--example example",
+        "--bench bench",
+    ] {
+        let command = format!("check {target} --message-format=json");
+        let output = ohm_own_library_cargo(&project, &command).run();
+        assert_ohm_reused_library(&output, "foo");
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        assert!(stdout.contains("function `unused` is never used"));
+    }
+
+    ohm_own_library_cargo(&project, "check --bench bench -v")
+        .with_stderr_does_not_contain("[RUNNING]")
+        .with_stderr_contains("[WARNING] function `unused` is never used")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_own_library_reuse_keeps_explicit_library_roots_checked() {
+    for selection in ["--lib", "--lib --test integration"] {
+        let project = ohm_own_library_project();
+        ohm_own_library_cargo(&project, "test --no-run --test integration").run();
+        let output = ohm_own_library_cargo(
+            &project,
+            &format!("check {selection} -v --message-format=json"),
+        )
+        .run();
+        assert_ohm_metadata_only_check(&output, "foo");
+        let warnings = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| {
+                event["reason"] == "compiler-message"
+                    && event["target"]["kind"] == serde_json::json!(["lib"])
+                    && event["message"]["code"]["code"] == "dead_code"
+            })
+            .count();
+        assert_eq!(warnings, 1, "the library warning must be emitted once");
+    }
+}
+
+#[cargo_test]
+fn ohm_own_library_reuse_respects_opt_out() {
+    let project = ohm_own_library_project();
+    ohm_own_library_cargo(&project, "test --no-run --test integration").run();
+    let output = project
+        .cargo("-Zohm-defaults=no check --test integration -v")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .run();
+    assert_ohm_metadata_only_check(&output, "foo");
+}
+
+#[cargo_test]
+fn ohm_own_library_reuse_rechecks_changed_source() {
+    let project = ohm_own_library_project();
+    ohm_own_library_cargo(&project, "test --no-run --test integration").run();
+    project.change_file("src/lib.rs", "compile_error!(\"own library changed\");");
+    let output = ohm_own_library_cargo(&project, "check --test integration -v")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] own library changed")
+        .run();
+    assert_ohm_metadata_only_check(&output, "foo");
+}
+
+#[cargo_test]
+fn ohm_own_library_reuse_requires_metadata_and_diagnostics() {
+    for pattern in [
+        "target/debug/build/foo/*/out/libfoo-*.rmeta",
+        "target/debug/build/foo/*/fingerprint/output-lib-foo",
+        "target/debug/build/foo/*/fingerprint/ohm-message-provenance-lib-foo",
+    ] {
+        let project = ohm_own_library_project();
+        ohm_own_library_cargo(&project, "test --no-run --test integration").run();
+        let artifacts: Vec<_> = project.glob(pattern).map(Result::unwrap).collect();
+        assert_eq!(
+            artifacts.len(),
+            1,
+            "expected one native artifact: {pattern}"
+        );
+        std::fs::remove_file(&artifacts[0]).unwrap();
+        let output = ohm_own_library_cargo(&project, "check --test integration -v")
+            .with_stderr_contains("[WARNING] function `unused` is never used")
+            .run();
+        assert_ohm_metadata_only_check(&output, "foo");
+    }
+}
+
+#[cargo_test]
+fn ohm_own_library_reuse_respects_compiler_wrappers() {
+    for variable in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
+        let project = ohm_own_library_project();
+        ohm_own_library_cargo(&project, "test --no-run --test integration")
+            .env(variable, tools::echo_wrapper())
+            .run();
+        let output = ohm_own_library_cargo(&project, "check --test integration -v")
+            .env(variable, tools::echo_wrapper())
+            .with_stderr_contains("WRAPPER CALLED: rustc --crate-name foo [..]")
+            .run();
+        assert_ohm_metadata_only_check(&output, "foo");
+    }
+}
+
+#[cargo_test]
+fn ohm_own_library_reuse_respects_macro_trust() {
+    let project = ohm_workspace_macro_project();
+    project.change_file(
+        "local/tests/integration.rs",
+        "extern crate local; #[test] fn integration() { assert_eq!(local::value(), 42); }",
+    );
+    project.change_file(
+        "helper/src/lib.rs",
+        r#"
+            pub fn expansion() -> &'static str {
+                if std::env::var_os("OHM_OWN_LIBRARY_MACRO_INPUT").is_some() {
+                    "compile_error!(\"untracked own macro input changed\")"
+                } else {
+                    "23u32"
+                }
+            }
+        "#,
+    );
+    let flags = &["ohm-reuse-built-deps", "ohm-proc-macro-trust"];
+    project
+        .cargo("-Zohm-reuse-built-deps -Zohm-proc-macro-trust=all test --no-run -p local --test integration")
+        .masquerade_as_nightly_cargo(flags)
+        .env_remove("OHM_OWN_LIBRARY_MACRO_INPUT")
+        .run();
+    let output = project
+        .cargo("-Zohm-reuse-built-deps -Zohm-proc-macro-trust=all check -p local --test integration --message-format=json")
+        .masquerade_as_nightly_cargo(flags)
+        .env_remove("OHM_OWN_LIBRARY_MACRO_INPUT")
+        .run();
+    assert_ohm_reused_library(&output, "local");
+
+    let output = project
+        .cargo("-Zohm-reuse-built-deps -Zohm-proc-macro-trust=audited check -p local --test integration -v")
+        .masquerade_as_nightly_cargo(flags)
+        .env("OHM_OWN_LIBRARY_MACRO_INPUT", "changed")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] untracked own macro input changed")
+        .run();
+    assert_ohm_metadata_only_check(&output, "local");
+}
+
+#[cargo_test]
+fn ohm_own_library_reuse_revalidates_build_script_inputs() {
+    let project = ohm_workspace_build_script_project();
+    project.change_file(
+        "local/tests/integration.rs",
+        "extern crate local; #[test] fn integration() { assert_eq!(local::value(), 19); }",
+    );
+    let build = "test --no-run -p local --test integration";
+    let check = "check -p local --test integration -v";
+    ohm_workspace_build_script_cargo(&project, build).run();
+    let output =
+        ohm_workspace_build_script_cargo(&project, &format!("{check} --message-format=json"))
+            .with_stderr_does_not_contain("[RUNNING] `[..]/out/build_script_build[EXE]`")
+            .run();
+    assert_ohm_reused_library(&output, "local");
+
+    let original = project.read_file("local/input.rs");
+    project.change_file(
+        "local/input.rs",
+        "compile_error!(\"own script input changed\");",
+    );
+    let output = ohm_workspace_build_script_cargo(&project, check)
+        .with_status(101)
+        .with_stderr_contains("[ERROR] own script input changed")
+        .run();
+    assert_ohm_metadata_only_check(&output, "local");
+
+    project.change_file("local/input.rs", &original);
+    ohm_workspace_build_script_cargo(&project, build).run();
+    let output = ohm_workspace_build_script_cargo(&project, check)
+        .env(
+            "OHM_LOCAL_BUILD_INPUT",
+            "compile_error!(\"own script environment changed\");",
+        )
+        .with_status(101)
+        .with_stderr_contains("[ERROR] own script environment changed")
+        .run();
+    assert_ohm_metadata_only_check(&output, "local");
+}
+
+#[cargo_test]
 fn ohm_reuses_fresh_built_workspace_members_during_checks() {
     let project = ohm_workspace_project();
 
@@ -1686,6 +2550,94 @@ fn ohm_reuses_fresh_built_workspace_members_during_checks() {
             .is_some_and(|path| path.ends_with(".rmeta"))),
         "a promoted workspace dependency must retain check-mode JSON: {artifact}",
     );
+}
+
+#[cargo_test]
+fn ohm_workspace_macro_reuse_validates_owned_sources() {
+    let project = ohm_workspace_macro_project();
+    let build = "-Zohm-reuse-built-deps build -p application";
+    let check = "-Zohm-reuse-built-deps check -p application -v";
+    let flags = &["ohm-reuse-built-deps", "ohm-proc-macro-trust"];
+
+    project
+        .cargo(build)
+        .masquerade_as_nightly_cargo(flags)
+        .run();
+    project
+        .cargo("-Zohm-reuse-built-deps check -p application -v")
+        .masquerade_as_nightly_cargo(flags)
+        .with_stderr_contains("[CHECKING] local v1.0.0 ([ROOT]/foo/local)")
+        .run();
+    project
+        .cargo(check)
+        .masquerade_as_nightly_cargo(flags)
+        .env("CARGO_UNSTABLE_OHM_PROC_MACRO_TRUST", "all")
+        .with_stderr_contains("[FRESH] local v1.0.0 ([ROOT]/foo/local)")
+        .with_stderr_does_not_contain("[CHECKING] local v1.0.0 ([ROOT]/foo/local)")
+        .run();
+
+    let original_helper = project.read_file("helper/src/lib.rs");
+    project.change_file(
+        "helper/src/lib.rs",
+        r#"pub fn expansion() -> &'static str { "compile_error!(\"helper changed\")" }"#,
+    );
+    project
+        .cargo(check)
+        .masquerade_as_nightly_cargo(flags)
+        .env("CARGO_UNSTABLE_OHM_PROC_MACRO_TRUST", "all")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] helper changed")
+        .run();
+
+    project.change_file("helper/src/lib.rs", &original_helper);
+    project
+        .cargo(build)
+        .masquerade_as_nightly_cargo(flags)
+        .run();
+    project.change_file(
+        "macro/src/lib.rs",
+        r#"#[proc_macro] pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream { "compile_error!(\"macro changed\")".parse().unwrap() }"#,
+    );
+    project
+        .cargo(check)
+        .masquerade_as_nightly_cargo(flags)
+        .env("CARGO_UNSTABLE_OHM_PROC_MACRO_TRUST", "all")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] macro changed")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_workspace_macro_reuse_rejects_local_build_scripts() {
+    let project = ohm_workspace_macro_project();
+    project.change_file("macro/build.rs", "fn main() {}\n");
+    project
+        .cargo("-Zohm-reuse-built-deps build -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .run();
+    project
+        .cargo("-Zohm-reuse-built-deps -Zohm-proc-macro-trust=all check -p application -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps", "ohm-proc-macro-trust"])
+        .with_stderr_contains("[CHECKING] local v1.0.0 ([ROOT]/foo/local)")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_workspace_macro_reuse_rejects_nonmember_helpers() {
+    let project = ohm_workspace_macro_project();
+    project.change_file(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"application\", \"local\", \"macro\"]\nexclude = [\"helper\"]\nresolver = \"2\"\n",
+    );
+    project
+        .cargo("-Zohm-reuse-built-deps build -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .run();
+    project
+        .cargo("-Zohm-reuse-built-deps -Zohm-proc-macro-trust=all check -p application -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps", "ohm-proc-macro-trust"])
+        .with_stderr_contains("[CHECKING] local v1.0.0 ([ROOT]/foo/local)")
+        .run();
 }
 
 #[cargo_test]
@@ -1783,25 +2735,320 @@ fn ohm_rechecks_workspace_members_with_compiler_wrappers() {
 }
 
 #[cargo_test]
-fn ohm_rechecks_workspace_members_with_local_build_scripts() {
-    let project = ohm_workspace_project();
+fn ohm_workspace_build_script_reuse_preserves_fresh_outputs() {
+    let project = ohm_workspace_build_script_project();
+    ohm_workspace_build_script_cargo(&project, "build -p application").run();
+    ohm_workspace_build_script_cargo(&project, "check -p application -v")
+        .with_stderr_contains("[FRESH] dependency v1.0.0")
+        .with_stderr_contains("[FRESH] local v1.0.0 ([ROOT]/foo/local)")
+        .with_stderr_contains("[FRESH] middle v1.0.0 ([ROOT]/foo/middle)")
+        .with_stderr_does_not_contain("[CHECKING] local")
+        .with_stderr_does_not_contain("[CHECKING] middle")
+        .with_stderr_does_not_contain("[COMPILING]")
+        .with_stderr_does_not_contain("[RUNNING] `[..]/out/build_script_build[EXE]`")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_workspace_build_script_reuse_requires_generated_inputs() {
+    let project = ohm_workspace_build_script_project();
+    ohm_workspace_build_script_cargo(&project, "build -p application").run();
+    let generated: Vec<_> = project
+        .glob("target/**/generated.rs")
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(generated.len(), 1);
+    std::fs::remove_file(&generated[0]).unwrap();
+
+    // The script watches its source and input, not the generated file. Preserve
+    // ordinary Cargo's missing-include diagnostic instead of reusing the library.
+    let output = ohm_workspace_build_script_cargo(&project, "check -p application -v")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] couldn't [..]generated.rs[..]")
+        .with_stderr_does_not_contain("[FRESH] local")
+        .with_stderr_does_not_contain("[FRESH] middle")
+        .run();
+    assert_ohm_metadata_only_check(&output, "local");
+}
+
+#[cargo_test]
+fn ohm_workspace_build_script_reuse_revalidates_file_and_environment_inputs() {
+    let project = ohm_workspace_build_script_project();
+    ohm_workspace_build_script_cargo(&project, "build -p application").run();
+    project.change_file(
+        "local/input.rs",
+        r#"
+            #[deprecated(note = "watched input changed")]
+            fn old_value() -> u32 { 42 }
+            pub fn value() -> u32 { old_value() }
+        "#,
+    );
+    let output = ohm_workspace_build_script_cargo(&project, "check -p application -v")
+        .with_stderr_contains(
+            "[WARNING] use of deprecated function `old_value`: watched input changed",
+        )
+        .with_stderr_contains("[FRESH] unrelated v1.0.0 ([ROOT]/foo/unrelated)")
+        .with_stderr_does_not_contain("[CHECKING] unrelated")
+        .run();
+    assert_ohm_metadata_only_check(&output, "local");
+    assert_ohm_metadata_only_check(&output, "middle");
+
+    ohm_workspace_build_script_cargo(&project, "build -p application").run();
+    let output = ohm_workspace_build_script_cargo(&project, "check -p application -v")
+        .env(
+            "OHM_LOCAL_BUILD_INPUT",
+            "compile_error!(\"tracked environment changed\");",
+        )
+        .with_status(101)
+        .with_stderr_contains("[ERROR] tracked environment changed")
+        .with_stderr_contains("[FRESH] unrelated v1.0.0 ([ROOT]/foo/unrelated)")
+        .with_stderr_does_not_contain("[FRESH] middle")
+        .run();
+    assert_ohm_metadata_only_check(&output, "local");
+}
+
+#[cargo_test]
+fn ohm_workspace_build_script_reuse_revalidates_build_helpers() {
+    let project = ohm_workspace_build_script_project();
+    project.change_file(
+        "local/Cargo.toml",
+        &format!(
+            "{}\n[build-dependencies]\nhelper = {{ path = \"../helper\" }}\n",
+            project.read_file("local/Cargo.toml")
+        ),
+    );
+    project.change_file("helper/Cargo.toml", &basic_manifest("helper", "1.0.0"));
+    project.change_file(
+        "helper/src/lib.rs",
+        r#"pub fn source() -> &'static str { "pub fn value() -> u32 { 19 }" }"#,
+    );
+    project.change_file(
+        "helper/build.rs",
+        r#"
+            fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                if let Ok(warning) = std::env::var("OHM_LOCAL_UNTRACKED_INPUT") {
+                    println!("cargo:warning={warning}");
+                }
+            }
+        "#,
+    );
     project.change_file(
         "local/build.rs",
-        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }",
+        r#"
+            fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(output.join("generated.rs"), helper::source()).unwrap();
+            }
+        "#,
     );
-
-    project
-        .cargo("-Zohm-reuse-built-deps build -p application")
-        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+    ohm_workspace_build_script_cargo(&project, "-Zohm-worktree-seeds=no build -p application")
+        .run();
+    ohm_workspace_build_script_cargo(&project, "-Zohm-worktree-seeds=no check -p application -v")
+        .with_stderr_contains("[FRESH] local v1.0.0 ([ROOT]/foo/local)")
+        .with_stderr_does_not_contain("[CHECKING] local")
         .run();
 
-    project
-        .cargo("-Zohm-reuse-built-deps check -p application -v")
-        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
-        .with_stderr_contains("[FRESH] dependency v1.0.0")
-        .with_stderr_contains("[CHECKING] local v1.0.0 ([ROOT]/foo/local)")
-        .with_stderr_does_not_contain("[COMPILING] local v1.0.0")
+    // The invalidated execution reaches local only through host helper and
+    // build-script units, none of which is a promoted library itself.
+    // Keep generated code unchanged; a new warning proves the script executes.
+    remove_ohm_run_success(&project.build_dir(), "helper");
+    let output = ohm_workspace_build_script_cargo(
+        &project,
+        "-Zohm-worktree-seeds=no check -p application -v",
+    )
+    .env("OHM_LOCAL_UNTRACKED_INPUT", "helper run marker missing")
+    .with_stderr_contains("[WARNING] [..]helper run marker missing")
+    .with_stderr_contains("[RUNNING] `[..]/out/build_script_build[EXE]`")
+    .with_stderr_contains("[FRESH] unrelated v1.0.0 ([ROOT]/foo/unrelated)")
+    .with_stderr_does_not_contain("[FRESH] middle")
+    .run();
+    assert_ohm_metadata_only_check(&output, "local");
+    assert_ohm_metadata_only_check(&output, "middle");
+
+    // Restore the successful native state before testing a helper source edit.
+    ohm_workspace_build_script_cargo(&project, "-Zohm-worktree-seeds=no build -p application")
         .run();
+    project.change_file(
+        "helper/src/lib.rs",
+        r#"pub fn source() -> &'static str { "compile_error!(\"build helper changed\");" }"#,
+    );
+    let output = ohm_workspace_build_script_cargo(
+        &project,
+        "-Zohm-worktree-seeds=no check -p application -v",
+    )
+    .with_status(101)
+    .with_stderr_contains("[ERROR] build helper changed")
+    .with_stderr_contains("[FRESH] unrelated v1.0.0 ([ROOT]/foo/unrelated)")
+    .with_stderr_does_not_contain("[FRESH] middle")
+    .run();
+    assert_ohm_metadata_only_check(&output, "local");
+}
+
+#[cargo_test]
+fn ohm_workspace_build_script_reuse_requires_completed_script_execution() {
+    let project = ohm_workspace_build_script_project();
+    for (layout, flags) in [
+        ("private", "-Zohm-worktree-seeds=no"),
+        (
+            "shared",
+            "-Zohm-shared-registry-cache -Zohm-worktree-seeds=no",
+        ),
+        ("seeded", "-Zohm-shared-registry-cache -Zohm-worktree-seeds"),
+    ] {
+        if layout == "seeded" && !ohm_compiler_supports_defaults() {
+            continue;
+        }
+        let build_directory = project.root().join(format!("build-{layout}"));
+        let target_directory = project.root().join(format!("target-{layout}"));
+        ohm_workspace_build_script_cargo(&project, &format!("{flags} build -p application"))
+            .env("CARGO_BUILD_BUILD_DIR", &build_directory)
+            .env("CARGO_TARGET_DIR", &target_directory)
+            .run();
+        remove_ohm_run_success(&build_directory, "local");
+
+        // This input is deliberately unwatched: removing the successful-run
+        // marker must force execution even when the recursive input hash matches.
+        let output =
+            ohm_workspace_build_script_cargo(&project, &format!("{flags} check -p application -v"))
+                .env("CARGO_BUILD_BUILD_DIR", &build_directory)
+                .env("CARGO_TARGET_DIR", &target_directory)
+                .env(
+                    "OHM_LOCAL_UNTRACKED_INPUT",
+                    "compile_error!(\"missing run marker\");",
+                )
+                .with_status(101)
+                .with_stderr_contains("[ERROR] missing run marker")
+                .with_stderr_contains("[FRESH] unrelated v1.0.0 ([ROOT]/foo/unrelated)")
+                .with_stderr_does_not_contain("[FRESH] middle")
+                .run();
+        assert_ohm_metadata_only_check(&output, "local");
+    }
+}
+
+#[cargo_test]
+fn ohm_workspace_build_script_reuse_revalidates_links_metadata() {
+    let project = ohm_workspace_build_script_project();
+    project.change_file(
+        "local/Cargo.toml",
+        &format!(
+            "{}\nprovider = {{ path = \"../provider\" }}\n",
+            project.read_file("local/Cargo.toml")
+        ),
+    );
+    project.change_file(
+        "provider/Cargo.toml",
+        &format!(
+            "{}\nlinks = \"ohm_provider\"\n",
+            basic_manifest("provider", "1.0.0")
+        ),
+    );
+    project.change_file("provider/src/lib.rs", "");
+    project.change_file(
+        "provider/build.rs",
+        r#"
+            fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                println!("cargo:rerun-if-changed=input.rs");
+                let source = std::fs::read_to_string("input.rs").unwrap();
+                println!("cargo::metadata=source={source}");
+                if let Ok(warning) = std::env::var("OHM_LOCAL_UNTRACKED_INPUT") {
+                    println!("cargo:warning={warning}");
+                }
+            }
+        "#,
+    );
+    project.change_file(
+        "local/build.rs",
+        r#"
+            fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(output.join("generated.rs"), std::env::var("DEP_OHM_PROVIDER_SOURCE").unwrap()).unwrap();
+            }
+        "#,
+    );
+    for remove_marker in [false, true] {
+        project.change_file("provider/input.rs", "pub fn value() -> u32 { 19 }");
+        ohm_workspace_build_script_cargo(&project, "-Zohm-worktree-seeds=no build -p application")
+            .run();
+        let mut check = ohm_workspace_build_script_cargo(
+            &project,
+            "-Zohm-worktree-seeds=no check -p application -v",
+        );
+        let failure = "compile_error!(\"links metadata changed\");";
+        if remove_marker {
+            // Isolate missing-record fallback while the links metadata stays unchanged.
+            remove_ohm_run_success(&project.build_dir(), "provider");
+            check
+                .env("OHM_LOCAL_UNTRACKED_INPUT", "provider run marker missing")
+                .with_stderr_contains("[WARNING] [..]provider run marker missing")
+                .with_stderr_contains("[RUNNING] `[..]/out/build_script_build[EXE]`");
+        } else {
+            project.change_file("provider/input.rs", failure);
+            check
+                .with_status(101)
+                .with_stderr_contains("[ERROR] links metadata changed");
+        }
+        let output = check
+            .with_stderr_contains("[FRESH] unrelated v1.0.0 ([ROOT]/foo/unrelated)")
+            .with_stderr_does_not_contain("[FRESH] middle")
+            .run();
+        assert_ohm_metadata_only_check(&output, "local");
+        if remove_marker {
+            assert_ohm_metadata_only_check(&output, "provider");
+            assert_ohm_metadata_only_check(&output, "middle");
+        }
+    }
+}
+
+#[cargo_test]
+fn ohm_workspace_build_script_reuse_revalidates_overrides() {
+    let project = ohm_workspace_build_script_project();
+    project.change_file(
+        "local/Cargo.toml",
+        &project
+            .read_file("local/Cargo.toml")
+            .replace("[dependencies]", "links = \"ohm_override\"\n[dependencies]"),
+    );
+    project.change_file(
+        "local/build.rs",
+        "fn main() { panic!(\"overridden script must not execute\"); }",
+    );
+    project.change_file(
+        "local/src/lib.rs",
+        "include!(env!(\"OHM_OVERRIDE_SOURCE\"));",
+    );
+    project.change_file(
+        "local/src/before.rs",
+        "pub fn value() -> u32 { dependency::value() }",
+    );
+    project.change_file(
+        "local/src/after.rs",
+        "compile_error!(\"script override changed\");",
+    );
+    let configuration = |source| {
+        format!(
+            "[target.{}.ohm_override]\nrustc-env = {{ OHM_OVERRIDE_SOURCE = \"{source}\" }}\n",
+            cargo_test_support::rustc_host()
+        )
+    };
+    project.change_file(".cargo/config.toml", &configuration("before.rs"));
+    ohm_workspace_build_script_cargo(&project, "build -p application").run();
+    ohm_workspace_build_script_cargo(&project, "check -p application -v")
+        .with_stderr_contains("[FRESH] local v1.0.0 ([ROOT]/foo/local)")
+        .with_stderr_does_not_contain("[CHECKING] local")
+        .with_stderr_does_not_contain("[RUNNING] `[..]/out/build_script_build[EXE]`")
+        .run();
+
+    project.change_file(".cargo/config.toml", &configuration("after.rs"));
+    let output = ohm_workspace_build_script_cargo(&project, "check -p application -v")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] script override changed")
+        .with_stderr_does_not_contain("[RUNNING] `[..]/out/build_script_build[EXE]`")
+        .run();
+    assert_ohm_metadata_only_check(&output, "local");
 }
 
 #[cargo_test]
