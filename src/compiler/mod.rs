@@ -409,6 +409,197 @@ fn unit_suppresses_default_public_api_hash(
         && fingerprint::unit_public_api_hash_override(build_runner, unit).is_none()
 }
 
+/// Only binary checks may reuse a result after a dependency's declaration locations move.
+/// Intermediates can reexport those locations in their own metadata.
+fn terminal_check_hash(runner: &BuildRunner<'_, '_>, unit: &Unit, check_messages: bool) -> bool {
+    if !runner.bcx.gctx.cli_unstable().ohm_defaults()
+        || !matches!(unit.mode, CompileMode::Check { test: false })
+        || !unit.target.is_lib()
+        || unit.target.proc_macro()
+        || unit.artifact.is_true()
+        || !unit.profile.incremental
+        || !runner.bcx.ws.is_member(&unit.pkg)
+        || runner.bcx.roots.contains(unit)
+        || fingerprint::unit_public_api_hash_override(runner, unit).is_some()
+    {
+        return false;
+    }
+
+    let mut found_consumer = false;
+    for (consumer, dependencies) in &runner.bcx.unit_graph {
+        if dependencies.iter().any(|dep| dep.unit == *unit) {
+            if !runner.is_terminal_check_unit(consumer)
+                || !consumer.target.is_bin()
+                || consumer.mode != unit.mode
+                || (check_messages && !can_replay_terminal_diagnostics(runner, unit, consumer))
+            {
+                return false;
+            }
+            found_consumer = true;
+        }
+    }
+    found_consumer
+        && runner
+            .bcx
+            .rustc()
+            .supports_metadata_hint(runner.bcx.gctx, "-Zohm-terminal-check-hash")
+}
+
+/// A declaration can move without changing a terminal hash. Replay a warning
+/// only if its locations all come from a file checked for freshness by the binary.
+fn can_replay_terminal_diagnostics(
+    runner: &BuildRunner<'_, '_>,
+    producer: &Unit,
+    unit: &Unit,
+) -> bool {
+    let path = runner.files().message_cache_path(unit);
+    if matches!(path.try_exists(), Ok(false)) {
+        // A new binary will be checked anyway. For an existing binary, a removed
+        // output file may have contained a warning referring to this library.
+        let fingerprint = runner.files().fingerprint_file_path(unit, "");
+        return matches!(fingerprint.try_exists(), Ok(false));
+    }
+    let Ok(output) = paths::read_regular_bounded(&path, 1024 * 1024) else {
+        return false;
+    };
+    if !output.ends_with(b"\n") {
+        return false;
+    }
+    let inputs = OnceCell::new();
+    let is_local = |name: &str| {
+        if !Path::new(name)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return false;
+        }
+        let inputs = inputs.get_or_init(|| {
+            // Do not infer source identity from remapped diagnostic paths.
+            let rustc = runner.bcx.rustc();
+            if rustc.wrapper.is_some()
+                || rustc.workspace_wrapper.is_some()
+                || runner.bcx.build_config.primary_unit_rustc.is_some()
+                || !worktree_seed_remap(runner, producer)?.local_sources
+                || !worktree_seed_remap(runner, unit)?.local_sources
+            {
+                return None;
+            }
+            fingerprint::parse_dep_info(
+                unit.pkg.root(),
+                &runner.files().build_root(unit),
+                &fingerprint::dep_info_loc(runner, unit),
+            )
+            .ok()?
+        });
+        let path = runner.bcx.ws.root().join(name);
+        path.starts_with(unit.pkg.root())
+            && inputs.as_ref().is_some_and(|info| {
+                info.foreign_span_marker.is_none() && info.files.contains_key(&path)
+            })
+    };
+    std::str::from_utf8(&output).is_ok_and(|lines| {
+        lines.lines().all(|line| {
+            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|message| {
+                match message["$message_type"].as_str() {
+                    Some("unused_extern" | "artifact") => true,
+                    Some("diagnostic") => local_terminal_warning(&message, &is_local),
+                    _ => false,
+                }
+            })
+        })
+    })
+}
+
+/// A diagnostic can also refer to declaration locations in its message text.
+/// Limit reuse to known lints and check every label and suggestion, including
+/// notes. An expansion may refer to another crate even when the call is local.
+fn local_terminal_warning(message: &serde_json::Value, is_local: impl Fn(&str) -> bool) -> bool {
+    use serde_json::Value;
+    if message["level"] != "warning" {
+        return false;
+    }
+    let (Some(spans), Some(children)) =
+        (message["spans"].as_array(), message["children"].as_array())
+    else {
+        return false;
+    };
+    if spans.is_empty() {
+        return message.get("code").is_some_and(Value::is_null)
+            && children.is_empty()
+            && message["message"].as_str().is_some_and(|text| {
+                text == "1 warning emitted"
+                    || text
+                        .strip_suffix(" warnings emitted")
+                        .is_some_and(|n| n.parse::<usize>().is_ok_and(|n| n >= 2))
+            });
+    }
+    if !matches!(
+        message["code"]["code"].as_str(),
+        Some("dead_code" | "deprecated" | "mismatched_lifetime_syntaxes" | "unexpected_cfgs")
+    ) {
+        return false;
+    }
+    let Some(name) = spans[0]["file_name"].as_str() else {
+        return false;
+    };
+    let local = |span: &Value| {
+        span["file_name"] == name && span.get("expansion").is_some_and(Value::is_null)
+    };
+    spans.iter().any(|span| span["is_primary"] == true)
+        && spans.iter().all(local)
+        && children.iter().all(|child| {
+            matches!(child["level"].as_str(), Some("note" | "help"))
+                && child.get("code").is_some_and(Value::is_null)
+                && child["children"].as_array().is_some_and(Vec::is_empty)
+                && child["spans"]
+                    .as_array()
+                    .is_some_and(|s| s.iter().all(local))
+        })
+        && is_local(name)
+}
+
+/// Prefer whole-crate invalidation when every consumer previously ignored this library.
+///
+/// This only selects a rustc encoding strategy. Consumers still receive the library
+/// and all the usual freshness and link checks, even if their usage has since changed.
+/// Keep the unit identity so a wider graph may use either fresh representation.
+fn prefer_full_crate_hash(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    if !matches!(
+        unit.mode,
+        CompileMode::Build | CompileMode::Check { test: false }
+    ) || !unit.target.is_lib()
+        || unit.target.proc_macro()
+        || unit.artifact.is_true()
+        || !unit.profile.incremental
+        || !runner.is_primary_package(unit)
+        || !runner.bcx.roots.contains(unit)
+        || runner.bcx.roots.iter().any(|root| root.pkg != unit.pkg)
+        || fingerprint::unit_public_api_hash_override(runner, unit).is_some()
+    {
+        return false;
+    }
+
+    let mut found_consumer = false;
+    for (consumer, dependencies) in &runner.bcx.unit_graph {
+        for dep in dependencies.iter().filter(|dep| dep.unit == *unit) {
+            if consumer.pkg != unit.pkg
+                || !consumer.target.is_bin()
+                || consumer.mode != unit.mode
+                || dep.manifest_deps.0.is_some()
+                || !ohm_early_tests::previously_unused(runner, consumer, dep.extern_crate_name)
+            {
+                return false;
+            }
+            found_consumer = true;
+        }
+    }
+    found_consumer
+        && runner
+            .bcx
+            .rustc()
+            .supports_metadata_hint(runner.bcx.gctx, "-Zohm-prefer-full-crate-hash")
+}
+
 /// Shares compiler identity across ordinary debug checks and builds, including
 /// non-incremental dependencies whose identity reaches an incremental consumer.
 /// Cargo's artifact and fingerprint identities remain distinct for each mode.
@@ -1489,6 +1680,20 @@ fn can_supply_rust_crates(path: &str) -> bool {
     !path.starts_with("native=") && !path.starts_with("framework=")
 }
 
+/// Whether another package can replace a Rust library without rebuilding the
+/// script or changing the compiler arguments that expose it to this unit.
+fn has_external_crate_inputs(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    build_runner
+        .build_scripts
+        .get(unit)
+        .is_some_and(|s| s.previous_external_crate_path)
+        || may_set_rustc_option(build_runner, unit, |name, value| match name {
+            "extern" => true,
+            "L" | "library-path" => can_supply_rust_crates(value),
+            _ => false,
+        })
+}
+
 /// Whether user-controlled compiler arguments can add untracked linker inputs.
 fn has_opaque_integration_linker_flags(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
     may_set_rustc_option(build_runner, unit, |name, _| {
@@ -1829,6 +2034,7 @@ fn rustc(
         && fingerprint
             .as_ref()
             .is_some_and(|fp| fp.native_recheck_can_reuse_codegen(build_runner, unit));
+    let external_crate_inputs = has_external_crate_inputs(build_runner, unit);
     let can_skip_compilation = fingerprint::unit_can_use_early_cutoff(build_runner, unit)
         && fingerprint
             .as_ref()
@@ -1909,9 +2115,28 @@ fn rustc(
         } else {
             early_test
         };
-        let observes_foreign_span = fingerprint
-            .as_ref()
-            .is_some_and(|fp| fp.observes_foreign_span());
+        // This package's build scripts can expose separate Rust libraries to its
+        // dependents. Rebuilding the publisher must advance its metadata even
+        // when the published search paths and its own public hash are unchanged.
+        let extra_crate_inputs = external_crate_inputs
+            || script_metadatas.as_ref().is_some_and(|scripts| {
+                let outputs = build_script_outputs.lock().unwrap();
+                scripts.iter().any(|metadata| {
+                    outputs.get(*metadata).is_none_or(|output| {
+                        output
+                            .library_paths
+                            .iter()
+                            .any(|path| path.as_ref().to_str().is_none_or(can_supply_rust_crates))
+                    })
+                })
+            });
+        if extra_crate_inputs {
+            state.invalid_public_api_hash();
+        }
+        let can_reuse_inputs = !extra_crate_inputs
+            && !fingerprint
+                .as_ref()
+                .is_some_and(|fp| fp.observes_foreign_span());
         // An unchanged public API does not cover files read directly by the compiler,
         // e.g. a dependency's metadata consumed by include_bytes! through a symlink.
         let compiler_inputs_are_fresh = std::cell::LazyCell::new(|| {
@@ -1920,7 +2145,7 @@ fn rustc(
             })
         });
         if let Some(ref fp) = fingerprint
-            && !observes_foreign_span
+            && can_reuse_inputs
         {
             tracing::info!(
                 "early cutoff check for {}: fs_status={:?}, outputs={:?}",
@@ -2012,7 +2237,7 @@ fn rustc(
         let use_cached_relink = early_test.is_none()
             && deferred_dev_names.is_empty()
             && can_relink_dependencies
-            && !observes_foreign_span
+            && can_reuse_inputs
             && relink_cache
                 .as_ref()
                 .is_some_and(|cache| cache.is_valid(extern_paths_hash))
@@ -2114,7 +2339,7 @@ fn rustc(
             (fingerprint.as_ref(), worktree_seed_namespace.as_deref())
             && early_test.is_none()
             && deferred_dev_names.is_empty()
-            && !observes_foreign_span
+            && can_reuse_inputs
             && fingerprint::can_reuse_after_scripts(
                 fingerprint,
                 &pkg_root,
@@ -3116,6 +3341,10 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         }
         if unit_suppresses_default_public_api_hash(build_runner, unit) {
             base.arg("-Zpublic-api-hash=no");
+        } else if terminal_check_hash(build_runner, unit, true) {
+            base.arg("-Zohm-terminal-check-hash");
+        } else if prefer_full_crate_hash(build_runner, unit) {
+            base.arg("-Zohm-prefer-full-crate-hash");
         }
     }
     add_worktree_seed_flags(build_runner, unit, &mut base);
