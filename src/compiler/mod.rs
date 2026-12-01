@@ -1232,9 +1232,13 @@ fn rustc(
         || (build_runner.bcx.gctx.cli_unstable().ohm_reuse_built_deps()
             && build_runner.bcx.ws.is_member(&unit.pkg)
             && !unit.target.for_host()
-            && ((unit.mode == CompileMode::Build && unit.target.is_lib())
+            && ((unit.mode == CompileMode::Build
+                && (unit.target.is_lib() || unit.target.is_executable()))
                 || (unit.mode == CompileMode::Test
-                    && unit.target.is_test()
+                    && (unit.target.is_lib()
+                        || unit.target.is_executable()
+                        || unit.target.is_test()
+                        || unit.target.is_bench())
                     && unit.target.harness())))
     {
         build_runner
@@ -2046,16 +2050,29 @@ fn prebuild_lock_exclusive(lock: LockKey) -> Work {
     })
 }
 
-/// Replays a validated native test as a check without publishing a check fingerprint.
-/// Test metadata is empty because no crate can import a test harness. Retaining
-/// the ordinary check paths preserves Cargo's artifact protocol; future checks
-/// must still validate the native proof or compile normally.
+/// Replays a validated native root as a check without publishing a check fingerprint.
+/// Libraries retain their real native metadata. Executables and test harnesses
+/// have empty metadata because no crate can import them. Future checks must
+/// still validate the native proof or compile normally.
 fn reused_test_check_work(
     build_runner: &mut BuildRunner<'_, '_>,
     check: &Unit,
     native: &Unit,
 ) -> CargoResult<Work> {
     let outputs = build_runner.outputs(check)?;
+    let metadata = if native.mode == CompileMode::Build && native.target.is_lib() {
+        Some(
+            build_runner
+                .outputs(native)?
+                .iter()
+                .find(|output| output.flavor == FileFlavor::Rmeta)
+                .expect("validated native library metadata")
+                .path
+                .clone(),
+        )
+    } else {
+        None
+    };
     let fingerprint_path = build_runner.files().fingerprint_file_path(check, "");
     let messages = replay_output_cache(
         check.pkg.package_id(),
@@ -2065,13 +2082,33 @@ fn reused_test_check_work(
         OutputOptions::for_fresh(build_runner, check),
     );
     Ok(Work::new(move |_| {
-        // Restoring an empty metadata file must not revive an older check
+        // Restoring a metadata file must not revive an older check
         // fingerprint whose output was missing. The native record remains
         // the sole proof for this result.
         paths::write(&fingerprint_path, b"")?;
         for output in outputs.iter() {
-            paths::create_dir_all(output.path.parent().unwrap())?;
-            paths::write(&output.path, b"")?;
+            let dir = output.path.parent().unwrap();
+            paths::create_dir_all(dir)?;
+            if let Some(metadata) = &metadata {
+                // rustc may have hard-linked the previous check output into its incremental
+                // cache. Avoid staging a new file on every check once the output is private.
+                let replace = match output.path.symlink_metadata() {
+                    #[cfg(unix)]
+                    Ok(m) if m.is_file() => std::os::unix::fs::MetadataExt::nlink(&m) != 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    _ => true,
+                };
+                if replace {
+                    let staging = tempfile::tempdir_in(dir)?;
+                    let staged = staging.path().join("metadata");
+                    paths::copy(metadata, &staged)?;
+                    std::fs::rename(staged, &output.path)?;
+                } else {
+                    paths::copy(metadata, &output.path)?;
+                }
+            } else {
+                paths::write(&output.path, b"")?;
+            }
         }
         Ok(())
     })
@@ -2891,14 +2928,10 @@ fn add_error_format_and_color(build_runner: &BuildRunner<'_, '_>, cmd: &mut Proc
     let mut json = String::from(
         "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent",
     );
-    if let MessageFormat::Short | MessageFormat::Json { short: true, .. } =
-        build_runner.bcx.build_config.message_format
-    {
-        json.push_str(",diagnostic-short");
-    } else if build_runner.bcx.gctx.shell().err_unicode()
-        && build_runner.bcx.gctx.cli_unstable().rustc_unicode
-    {
-        json.push_str(",diagnostic-unicode");
+    match build_runner.diagnostic_rendering() {
+        build_runner::DiagnosticRendering::Short => json.push_str(",diagnostic-short"),
+        build_runner::DiagnosticRendering::Unicode => json.push_str(",diagnostic-unicode"),
+        build_runner::DiagnosticRendering::Full => {}
     }
     if enable_timings {
         json.push_str(",timings");
