@@ -42,11 +42,21 @@ mod compilation_files;
 use self::compilation_files::CompilationFiles;
 pub use self::compilation_files::{Metadata, OutputFile, UnitHash};
 
-/// The speculative build-mode dependency graph cannot safely reuse every
-/// required registry artifact and must be regenerated in ordinary check mode.
+/// Registry packages whose built artifacts cannot safely satisfy a check.
+///
+/// Regenerating the graph without these packages preserves independently fresh
+/// registry builds instead of disabling reuse for the entire dependency graph.
 #[derive(Debug, thiserror::Error)]
 #[error("an existing registry build artifact is missing or stale")]
-pub(crate) struct StaleBuiltRegistryDependency;
+pub(crate) struct StaleBuiltRegistryDependency {
+    pub(crate) packages: HashSet<PackageId>,
+    pub(crate) ordinary_check_might_exist: bool,
+}
+
+#[derive(Deserialize)]
+struct ExistingFingerprintProfile {
+    profile: u64,
+}
 
 /// Additional facts needed to safely reuse an ordinary build as a check.
 ///
@@ -426,7 +436,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             for dependency in dependencies {
                 terminal_check_units.remove(&dependency.unit);
                 if reuse_built_registry_dependencies
-                    && Self::is_promotable_registry_dependency(&dependency.unit)
+                    && Self::is_promotable_registry_dependency(bcx, &dependency.unit)
                 {
                     if parent.mode.is_check() {
                         reused_registry_units.insert(dependency.unit.clone());
@@ -447,7 +457,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 while let Some(unit) = pending.pop() {
                     if let Some(dependencies) = bcx.unit_graph.get(&unit) {
                         for dependency in dependencies {
-                            if Self::is_promotable_registry_dependency(&dependency.unit)
+                            if Self::is_promotable_registry_dependency(bcx, &dependency.unit)
                                 && registry_units.insert(dependency.unit.clone())
                             {
                                 pending.push(dependency.unit.clone());
@@ -505,6 +515,178 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         Ok(self.compilation)
     }
 
+    /// Conservatively checks whether every root has an existing same-profile check.
+    ///
+    /// A speculative graph changes dependency metadata and therefore the root's
+    /// fingerprint directory. Scan only siblings in the locked workspace/profile
+    /// namespace; ambiguous entries retain the complete ordinary graph probe.
+    fn ordinary_check_might_exist(&self) -> bool {
+        self.bcx.roots.iter().all(|unit| {
+            if !unit.mode.is_check() {
+                return true;
+            }
+
+            let fingerprint = self.files().fingerprint_file_path(unit, "");
+            let Some(filename) = fingerprint.file_name() else {
+                return true;
+            };
+            let Some(directory) = fingerprint.parent() else {
+                return true;
+            };
+            let new_layout = self.bcx.gctx.cli_unstable().build_dir_new_layout;
+            let search_directory = if new_layout {
+                directory.parent().and_then(Path::parent)
+            } else {
+                directory.parent()
+            };
+            let Some(search_directory) = search_directory else {
+                return true;
+            };
+            let entries = match std::fs::read_dir(search_directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+                Err(_) => return true,
+            };
+            let prefix = format!("{}-", unit.pkg.package_id().name());
+            let expected_profile = fingerprint::unit_profile_hash(self, unit);
+
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return true;
+                };
+                if !new_layout && !entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    continue;
+                }
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => {}
+                    Ok(kind) if kind.is_symlink() => return true,
+                    Ok(_) => continue,
+                    Err(_) => return true,
+                }
+
+                let candidate = if new_layout {
+                    entry.path().join("fingerprint").join(filename)
+                } else {
+                    entry.path().join(filename)
+                };
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(metadata) if metadata.is_file() => {}
+                    Ok(_) => return true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return true,
+                }
+
+                let json = candidate.with_extension("json");
+                match std::fs::symlink_metadata(&json) {
+                    Ok(metadata) if metadata.is_file() => {}
+                    Ok(_) => return true,
+                    Err(_) => return true,
+                }
+                let Ok(contents) = std::fs::read(json) else {
+                    return true;
+                };
+                let Ok(existing) = serde_json::from_slice::<ExistingFingerprintProfile>(&contents)
+                else {
+                    return true;
+                };
+                if existing.profile == expected_profile {
+                    return true;
+                }
+            }
+
+            false
+        })
+    }
+
+    /// Compiles an established ordinary check graph when it can still be reused.
+    ///
+    /// Keep the package-cache and workspace locks held while validating fingerprints and
+    /// executing the selected graph. Consuming the runner also releases its workspace locks
+    /// before an alternative graph is prepared when this graph cannot be reused.
+    #[tracing::instrument(name = "compile", skip_all)]
+    pub(crate) fn compile_if_check_graph_is_reusable(
+        mut self,
+        exec: &Arc<dyn Executor>,
+    ) -> CargoResult<Option<Compilation<'gctx>>> {
+        if !matches!(self.bcx.build_config.intent, UserIntent::Check { .. })
+            || self.bcx.build_config.force_rebuild
+            || self.bcx.roots.is_empty()
+        {
+            return Ok(None);
+        }
+
+        let global_context = self.bcx.gctx;
+        let _lock = global_context.acquire_package_cache_lock(CacheLockMode::Shared)?;
+        let queue = JobQueue::new(self.bcx);
+        self.lto = super::lto::generate(self.bcx)?;
+        self.prepare_units()?;
+
+        if self.bcx.roots.iter().any(|unit| {
+            !unit.mode.is_check() || !self.files().fingerprint_file_path(unit, "").is_file()
+        }) {
+            return Ok(None);
+        }
+
+        self.prepare()?;
+        custom_build::build_map(&mut self)?;
+
+        let fine_grain_locking = self.bcx.gctx.cli_unstable().fine_grain_locking;
+        let workspace_is_locked = self
+            .files()
+            .layout(CompileKind::Host)
+            .build_dir()
+            .has_workspace_lock();
+        if fine_grain_locking && !workspace_is_locked {
+            let mut roots = self.bcx.roots.clone();
+            roots.sort_by_cached_key(|unit| self.files().build_unit_lock(unit));
+            for unit in roots {
+                self.lock_manager.lock_shared(&self, &unit)?;
+            }
+        }
+
+        let mut workspace_changed = false;
+        for unit in self.bcx.roots.clone() {
+            match fingerprint::existing_check_root(&mut self, &unit)? {
+                Some(fingerprint::ExistingCheckRoot::Fresh) => {}
+                Some(fingerprint::ExistingCheckRoot::WorkspaceChanged) => workspace_changed = true,
+                None => return Ok(None),
+            }
+        }
+
+        if workspace_changed {
+            let mut registry_check_units = self
+                .bcx
+                .unit_graph
+                .keys()
+                .filter(|unit| {
+                    unit.mode.is_check() && unit.pkg.package_id().source_id().is_remote_registry()
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if fine_grain_locking
+                && (!workspace_is_locked
+                    || registry_check_units
+                        .iter()
+                        .any(|unit| self.files().is_shared_registry_unit(unit)))
+            {
+                registry_check_units.sort_by_cached_key(|unit| self.files().build_unit_lock(unit));
+            }
+
+            for unit in registry_check_units {
+                if fine_grain_locking
+                    && (!workspace_is_locked || self.files().is_shared_registry_unit(&unit))
+                {
+                    self.lock_manager.lock_shared(&self, &unit)?;
+                }
+                if !fingerprint::existing_unit_is_fresh(&mut self, &unit)? {
+                    return Ok(None);
+                }
+            }
+        }
+
+        self.compile_prepared(exec, queue).map(Some)
+    }
+
     /// Starts compilation, waits for it to finish, and returns information
     /// about the result of compilation.
     ///
@@ -516,17 +698,31 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         // A shared lock is held during the duration of the build since rustc
         // needs to read from the `src` cache, and we don't want other
         // commands modifying the `src` cache while it is running.
-        let _lock = self
-            .bcx
-            .gctx
-            .acquire_package_cache_lock(CacheLockMode::Shared)?;
-        let mut queue = JobQueue::new(self.bcx);
+        let global_context = self.bcx.gctx;
+        let _lock = global_context.acquire_package_cache_lock(CacheLockMode::Shared)?;
+        let queue = JobQueue::new(self.bcx);
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
         self.prepare()?;
         custom_build::build_map(&mut self)?;
-        if !self.reused_registry_dependencies_are_fresh()? {
-            return Err(StaleBuiltRegistryDependency.into());
+        self.compile_prepared(exec, queue)
+    }
+
+    /// Executes a graph after its layouts, fingerprints, and build scripts are prepared.
+    ///
+    /// Both callers retain the package-cache lock for this method's entire execution.
+    fn compile_prepared(
+        mut self,
+        exec: &Arc<dyn Executor>,
+        mut queue: JobQueue<'gctx>,
+    ) -> CargoResult<Compilation<'gctx>> {
+        let stale_registry_packages = self.stale_reused_registry_dependencies()?;
+        if !stale_registry_packages.is_empty() {
+            return Err(StaleBuiltRegistryDependency {
+                packages: stale_registry_packages,
+                ordinary_check_might_exist: self.ordinary_check_might_exist(),
+            }
+            .into());
         }
         self.check_collisions()?;
         self.compute_metadata_for_doc_units();
@@ -1054,11 +1250,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// Validates the exact build-mode registry units selected by a check graph.
     /// This runs after Cargo has computed canonical unit hashes, LTO settings,
     /// output paths, and build-script dependencies, but before any rustc work.
-    fn reused_registry_dependencies_are_fresh(&mut self) -> CargoResult<bool> {
+    fn stale_reused_registry_dependencies(&mut self) -> CargoResult<HashSet<PackageId>> {
         if !self.bcx.gctx.cli_unstable().ohm_reuse_built_deps()
             || !matches!(self.bcx.build_config.intent, UserIntent::Check { .. })
         {
-            return Ok(true);
+            return Ok(HashSet::default());
         }
 
         let mut promoted_units = self
@@ -1069,7 +1265,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         promoted_units.sort_by_key(|unit| self.files().unit_hash(unit));
 
         if promoted_units.is_empty() {
-            return Ok(true);
+            return Ok(HashSet::default());
         }
 
         let mut registry_closure_units = HashSet::default();
@@ -1088,6 +1284,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                             .package_id()
                             .source_id()
                             .is_remote_registry()
+                            || self.bcx.ws.is_member(&dependency.unit.pkg)
                     })
                     .map(|dependency| dependency.unit.clone()),
             );
@@ -1098,12 +1295,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         // Host procedural macros, build scripts, and their dependencies have
         // independent package and build-override profiles. Check their actual
         // units too, not just the target libraries promoted by the check graph.
-        if registry_closure_units
+        let mut stale_units = registry_closure_units
             .iter()
-            .any(|unit| self.unit_uses_custom_codegen_backend(unit))
-        {
-            return Ok(false);
-        }
+            .filter(|unit| self.unit_uses_custom_codegen_backend(unit))
+            .cloned()
+            .collect::<HashSet<_>>();
 
         if self.bcx.gctx.cli_unstable().fine_grain_locking {
             // Keep the complete registry closure stable from the fingerprint
@@ -1116,11 +1312,16 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         // Future-incompatibility diagnostics can originate in any transitive
         // dependency, even when only its parent has an incoming check edge.
         let Some(expected_provenance) = self.registry_message_provenance()? else {
-            return Ok(false);
+            return Ok(promoted_units
+                .into_iter()
+                .map(|unit| unit.pkg.package_id())
+                .collect());
         };
+        // Equal provenance records share their authenticated driver and loader paths.
+        let mut compiler_search_directories = HashSet::default();
         for unit in registry_closure_units
             .iter()
-            .filter(|unit| Self::is_promotable_registry_dependency(unit))
+            .filter(|unit| Self::is_promotable_registry_dependency(self.bcx, unit))
         {
             let messages_available = std::fs::read(self.registry_message_provenance_path(unit))
                 .ok()
@@ -1138,24 +1339,14 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                         return false;
                     }
 
-                    if !provenance
-                        .compiler_search_directories
-                        .iter()
-                        .all(|directory| {
-                            compiler_driver_search_directory_is_unshadowed(
-                                &expected_provenance.compiler_driver.path,
-                                directory,
-                            )
-                        })
-                    {
-                        return false;
-                    }
+                    compiler_search_directories
+                        .extend(provenance.compiler_search_directories.iter().cloned());
 
                     let cached_messages = self.files().message_cache_path(unit);
                     provenance.messages_match(&cached_messages)
                 });
             if !messages_available {
-                return Ok(false);
+                stale_units.insert(unit.clone());
             }
         }
 
@@ -1171,11 +1362,70 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 || !has_output("rmeta")
                 || !fingerprint::existing_unit_is_fresh(self, unit)?
             {
-                return Ok(false);
+                stale_units.insert(unit.clone());
             }
         }
 
-        Ok(true)
+        // Every accepted record has the same authenticated compiler driver. Check each
+        // distinct loader directory once, after all fingerprints and diagnostics have
+        // been validated, so substitutions are rejected immediately before promotion.
+        if !compiler_search_directories.iter().all(|directory| {
+            compiler_driver_search_directory_is_unshadowed(
+                &expected_provenance.compiler_driver.path,
+                directory,
+            )
+        }) {
+            return Ok(promoted_units
+                .into_iter()
+                .map(|unit| unit.pkg.package_id())
+                .collect());
+        }
+
+        if stale_units.is_empty() {
+            return Ok(HashSet::default());
+        }
+
+        // A built parent cannot remain promoted when any dependency in its
+        // build closure must fall back to metadata-only checking. Propagate
+        // rejected artifacts towards their registry dependents, but leave
+        // independent branches and shared, otherwise-fresh leaves reusable.
+        let mut reverse_dependencies = HashMap::<Unit, Vec<Unit>>::default();
+        for unit in &registry_closure_units {
+            if !self.reused_registry_units.contains(unit) {
+                continue;
+            }
+            for dependency in self.unit_deps(unit) {
+                if dependency
+                    .unit
+                    .pkg
+                    .package_id()
+                    .source_id()
+                    .is_remote_registry()
+                    || self.bcx.ws.is_member(&dependency.unit.pkg)
+                {
+                    reverse_dependencies
+                        .entry(dependency.unit.clone())
+                        .or_default()
+                        .push(unit.clone());
+                }
+            }
+        }
+
+        let mut pending = stale_units.iter().cloned().collect::<Vec<_>>();
+        while let Some(unit) = pending.pop() {
+            if let Some(dependents) = reverse_dependencies.get(&unit) {
+                for dependent in dependents {
+                    if stale_units.insert(dependent.clone()) {
+                        pending.push(dependent.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(stale_units
+            .into_iter()
+            .map(|unit| unit.pkg.package_id())
+            .collect())
     }
 
     /// External backends are compiler plugins, and execute even for metadata
@@ -1263,10 +1513,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         )
     }
 
-    /// Returns whether a unit has the shape of a promotable registry library.
-    fn is_promotable_registry_dependency(unit: &Unit) -> bool {
+    /// Returns whether a unit has the shape of a promotable owned or registry library.
+    fn is_promotable_registry_dependency(bcx: &BuildContext<'_, '_>, unit: &Unit) -> bool {
         unit.mode == CompileMode::Build
-            && unit.pkg.package_id().source_id().is_remote_registry()
+            && (unit.pkg.package_id().source_id().is_remote_registry()
+                || bcx.ws.is_member(&unit.pkg))
             && !unit.target.for_host()
             && unit.target.is_lib()
             && !unit.artifact.is_true()

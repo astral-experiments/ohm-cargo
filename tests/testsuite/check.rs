@@ -1,6 +1,8 @@
 //! Tests for the `cargo check` command.
 
 use std::fmt::{self, Write};
+use std::io::{BufRead, BufReader, Read};
+use std::process::Stdio;
 
 use crate::prelude::*;
 use crate::utils::tools;
@@ -28,6 +30,55 @@ fn ohm_registry_project() -> Project {
         )
         .file(
             "src/lib.rs",
+            "pub fn value() -> u32 { dependency::value() }",
+        )
+        .build()
+}
+
+fn ohm_workspace_project() -> Project {
+    Package::new("dependency", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["application", "local"]
+                resolver = "2"
+            "#,
+        )
+        .file(
+            "application/Cargo.toml",
+            r#"
+                [package]
+                name = "application"
+                version = "0.0.1"
+                edition = "2021"
+
+                [dependencies]
+                local = { path = "../local" }
+            "#,
+        )
+        .file(
+            "application/src/lib.rs",
+            "pub fn value() -> u32 { local::value() }",
+        )
+        .file(
+            "local/Cargo.toml",
+            r#"
+                [package]
+                name = "local"
+                version = "1.0.0"
+                edition = "2021"
+
+                [dependencies]
+                dependency = "1.0.0"
+            "#,
+        )
+        .file(
+            "local/src/lib.rs",
             "pub fn value() -> u32 { dependency::value() }",
         )
         .build()
@@ -285,6 +336,692 @@ fn ohm_reuses_built_registry_dependency_closure() {
 [FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
 
 "#]])
+        .run();
+}
+
+#[cargo_test]
+fn ohm_reuses_compatible_test_built_registry_dependencies_when_features_change() {
+    Package::new("stable-leaf", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+    Package::new("stable-middle", "1.0.0")
+        .dep("stable-leaf", "1.0.0")
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { stable_leaf::value() }",
+        )
+        .publish();
+    Package::new("changing-leaf", "1.0.0")
+        .feature("development", &[])
+        .file("src/lib.rs", "pub fn value() -> u32 { 23 }")
+        .publish();
+    Package::new("changing-middle", "1.0.0")
+        .dep("changing-leaf", "1.0.0")
+        .dep("stable-leaf", "1.0.0")
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { changing_leaf::value() + stable_leaf::value() }",
+        )
+        .publish();
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2021"
+
+                [dependencies]
+                changing-middle = "1.0.0"
+                stable-middle = "1.0.0"
+
+                [dev-dependencies]
+                changing-leaf = { version = "1.0.0", features = ["development"] }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { changing_middle::value() + stable_middle::value() }",
+        )
+        .build();
+
+    p.cargo("test --no-run").run();
+    p.cargo("-Zohm-reuse-built-deps check -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[FRESH] stable-leaf v1.0.0")
+        .with_stderr_contains("[FRESH] stable-middle v1.0.0")
+        .with_stderr_contains("[CHECKING] changing-leaf v1.0.0")
+        .with_stderr_contains("[CHECKING] changing-middle v1.0.0")
+        .with_stderr_does_not_contain("[CHECKING] stable-leaf v1.0.0")
+        .with_stderr_does_not_contain("[CHECKING] stable-middle v1.0.0")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_preserves_fresh_checks_when_test_registry_features_change() {
+    Package::new("stable", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+    Package::new("changing", "1.0.0")
+        .feature("development", &[])
+        .file("src/lib.rs", "pub fn value() -> u32 { 23 }")
+        .publish();
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2021"
+
+                [dependencies]
+                changing = "1.0.0"
+                stable = "1.0.0"
+
+                [dev-dependencies]
+                changing = { version = "1.0.0", features = ["development"] }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { changing::value() + stable::value() }",
+        )
+        .build();
+
+    p.cargo("-Zohm-reuse-built-deps check")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .run();
+    p.cargo("test --no-run").run();
+
+    p.cargo("-Zohm-reuse-built-deps check -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .env("CARGO_LOG_PROFILE", "true")
+        .with_stderr_contains("[FRESH] stable v1.0.0")
+        .with_stderr_contains("[FRESH] changing v1.0.0")
+        .with_stderr_contains("[FRESH] foo v0.0.1 ([ROOT]/foo)")
+        .with_stderr_does_not_contain("[CHECKING]")
+        .run();
+
+    let trace = p
+        .glob("trace-*.json")
+        .next()
+        .expect("Cargo recorded its compilation trace")
+        .expect("compilation trace exists");
+    let events = serde_json::from_slice::<Vec<serde_json::Value>>(
+        &std::fs::read(trace).expect("read the compilation trace"),
+    )
+    .expect("parse the compilation trace");
+    let compile_spans = events
+        .iter()
+        .filter(|event| {
+            event["name"] == "compile"
+                && event["cat"] == "cargo::compiler::build_runner"
+                && event["ph"] == "B"
+        })
+        .count();
+    assert_eq!(
+        compile_spans, 2,
+        "both the speculative and selected graphs retain their compilation spans",
+    );
+}
+
+#[cargo_test]
+fn ohm_preserves_fresh_checks_while_holding_shared_workspace_locks() {
+    if !ohm_compiler_supports_defaults() {
+        return;
+    }
+
+    Package::new("stable", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+    Package::new("changing", "1.0.0")
+        .feature("development", &[])
+        .file("src/lib.rs", "pub fn value() -> u32 { 23 }")
+        .publish();
+
+    let project = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2021"
+
+                [dependencies]
+                changing = "1.0.0"
+                stable = "1.0.0"
+
+                [dev-dependencies]
+                changing = { version = "1.0.0", features = ["development"] }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { changing::value() + stable::value() }",
+        )
+        .build();
+    let build_directory = project.root().join("shared-build");
+
+    for command in ["check", "test --no-run"] {
+        project
+            .cargo(command)
+            .masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("__CARGO_OHM_DEFAULTS", "yes")
+            .env("CARGO_BUILD_BUILD_DIR", &build_directory)
+            .run();
+    }
+
+    project
+        .cargo("check -v")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .env("__CARGO_OHM_DEFAULTS", "yes")
+        .env("CARGO_BUILD_BUILD_DIR", &build_directory)
+        .with_stderr_contains("[FRESH] stable v1.0.0")
+        .with_stderr_contains("[FRESH] changing v1.0.0")
+        .with_stderr_contains("[FRESH] foo v0.0.1 ([ROOT]/foo)")
+        .with_stderr_does_not_contain("[CHECKING]")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_skips_cold_ordinary_check_graphs_after_test_builds() {
+    Package::new("stable", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+    Package::new("changing", "1.0.0")
+        .feature("development", &[])
+        .file("src/lib.rs", "pub fn value() -> u32 { 23 }")
+        .publish();
+
+    let project = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2021"
+
+                [dependencies]
+                changing = "1.0.0"
+                stable = "1.0.0"
+
+                [dev-dependencies]
+                changing = { version = "1.0.0", features = ["development"] }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { changing::value() + stable::value() }",
+        )
+        .build();
+
+    project.cargo("test --no-run").run();
+
+    let output = project
+        .cargo("-Zohm-reuse-built-deps check -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .env("RUST_FLAGS", "ignored")
+        .with_stderr_contains("[CHECKING] changing v1.0.0")
+        .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
+        .run();
+    let stderr = String::from_utf8(output.stderr).expect("Cargo diagnostics use UTF-8");
+
+    assert_eq!(
+        stderr
+            .matches("ignoring environment variable `RUST_FLAGS`")
+            .count(),
+        2,
+        "a cold check should prepare only its initial and selective fallback graphs: {stderr}",
+    );
+}
+
+#[cargo_test]
+fn ohm_preserves_established_check_graph_after_editing_the_root() {
+    Package::new("stable", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+    Package::new("changing", "1.0.0")
+        .feature("development", &[])
+        .file("src/lib.rs", "pub fn value() -> u32 { 23 }")
+        .publish();
+
+    let project = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2021"
+
+                [dependencies]
+                changing = "1.0.0"
+                helper = { path = "helper" }
+
+                [dev-dependencies]
+                changing = { version = "1.0.0", features = ["development"] }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { changing::value() + helper::value() }",
+        )
+        .file(
+            "helper/Cargo.toml",
+            r#"
+                [package]
+                name = "helper"
+                version = "0.0.1"
+                edition = "2021"
+
+                [dependencies]
+                stable = "1.0.0"
+            "#,
+        )
+        .file(
+            "helper/src/lib.rs",
+            "pub fn value() -> u32 { stable::value() }",
+        )
+        .build();
+
+    project
+        .cargo("-Zohm-reuse-built-deps check")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .run();
+    project.cargo("test --no-run").run();
+    project.change_file(
+        "src/lib.rs",
+        "pub fn value() -> u32 { changing::value() + helper::value() + 1 }",
+    );
+
+    project
+        .cargo("-Zohm-reuse-built-deps check -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[FRESH] stable v1.0.0")
+        .with_stderr_contains("[FRESH] changing v1.0.0")
+        .with_stderr_contains("[FRESH] helper v0.0.1 ([ROOT]/foo/helper)")
+        .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
+        .with_stderr_does_not_contain("[CHECKING] stable")
+        .with_stderr_does_not_contain("[CHECKING] changing")
+        .with_stderr_does_not_contain("[CHECKING] helper")
+        .run();
+
+    project.cargo("test --no-run").run();
+    project.change_file(
+        "helper/src/lib.rs",
+        "pub fn value() -> u32 { stable::value() + 1 }",
+    );
+    project.change_file(
+        "src/lib.rs",
+        "pub fn value() -> u32 { changing::value() + helper::value() + 2 }",
+    );
+
+    project
+        .cargo("-Zohm-reuse-built-deps check -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[FRESH] stable v1.0.0")
+        .with_stderr_contains("[FRESH] changing v1.0.0")
+        .with_stderr_contains("[CHECKING] helper v0.0.1 ([ROOT]/foo/helper)")
+        .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
+        .with_stderr_does_not_contain("[CHECKING] stable")
+        .with_stderr_does_not_contain("[CHECKING] changing")
+        .run();
+
+    project.cargo("test --no-run").run();
+    let mut removed_registry_metadata = false;
+    for artifact in project.glob("target/debug/build/changing/*/out/libchanging-*.rmeta") {
+        let artifact = artifact.expect("existing registry metadata path");
+        std::fs::remove_file(artifact).expect("remove only this fixture's registry metadata");
+        removed_registry_metadata = true;
+    }
+    assert!(removed_registry_metadata);
+    project.change_file(
+        "src/lib.rs",
+        "pub fn value() -> u32 { changing::value() + helper::value() + 3 }",
+    );
+
+    project
+        .cargo("-Zohm-reuse-built-deps check -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[CHECKING] changing v1.0.0")
+        .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_locks_fingerprints_before_preserving_established_check_graphs() {
+    Package::new("stable", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+    Package::new("changing", "1.0.0")
+        .feature("development", &[])
+        .file("src/lib.rs", "pub fn value() -> u32 { 23 }")
+        .publish();
+
+    for lock_shared_registry in [false, true] {
+        let worktree = if lock_shared_registry {
+            "shared-registry-fingerprint-lock"
+        } else {
+            "workspace-root-fingerprint-lock"
+        };
+        let project = project_in(worktree)
+            .file(
+                "Cargo.toml",
+                r#"
+                    [package]
+                    name = "foo"
+                    version = "0.0.1"
+                    edition = "2021"
+
+                    [dependencies]
+                    changing = "1.0.0"
+                    stable = "1.0.0"
+
+                    [dev-dependencies]
+                    changing = { version = "1.0.0", features = ["development"] }
+                "#,
+            )
+            .file(
+                "src/lib.rs",
+                "pub fn value() -> u32 { changing::value() + stable::value() }",
+            )
+            .build();
+        let build_directory = project.root().join("shared-build");
+        let locking_flag = if lock_shared_registry {
+            "-Zohm-shared-registry-cache"
+        } else {
+            "-Zfine-grain-locking"
+        };
+
+        for command in ["-Zohm-reuse-built-deps check", "test --no-run"] {
+            let mut cargo = crate::build_dir::shared_registry_cargo(
+                &project,
+                &format!("{locking_flag} {command}"),
+            );
+            cargo.masquerade_as_nightly_cargo(&[
+                "fine-grain-locking",
+                "ohm-shared-registry-cache",
+                "ohm-reuse-built-deps",
+            ]);
+            if lock_shared_registry {
+                cargo.env("CARGO_BUILD_BUILD_DIR", &build_directory);
+            }
+            cargo.run();
+        }
+
+        project.change_file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { changing::value() + stable::value() + 1 }",
+        );
+
+        let fingerprint_pattern = if lock_shared_registry {
+            "shared-build/debug/build/registries/*/changing/*/fingerprint/lib-changing"
+        } else {
+            "target/debug/build/foo/*/fingerprint/lib-foo"
+        };
+        let fingerprint = project
+            .glob(fingerprint_pattern)
+            .filter_map(Result::ok)
+            .find(|fingerprint| {
+                let Some(directory) = fingerprint.parent().and_then(|path| path.parent()) else {
+                    return false;
+                };
+                std::fs::read_dir(directory.join("out"))
+                    .ok()
+                    .is_some_and(|entries| {
+                        !entries.filter_map(Result::ok).any(|entry| {
+                            entry
+                                .path()
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                                == Some("rlib")
+                        })
+                    })
+            })
+            .expect("ordinary check fingerprint should exist");
+        let lock_path = fingerprint
+            .parent()
+            .and_then(|directory| directory.parent())
+            .expect("fingerprint should have a unit directory")
+            .join(".lock");
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("unit lock should exist");
+        lock.lock()
+            .expect("fixture should acquire the unit lock exclusively");
+
+        let original_fingerprint =
+            std::fs::read(&fingerprint).expect("fingerprint should be readable");
+        std::fs::write(&fingerprint, b"0000000000000000")
+            .expect("fixture should model a fingerprint update in progress");
+
+        let mut cargo = crate::build_dir::shared_registry_cargo(
+            &project,
+            &format!("{locking_flag} -Zohm-reuse-built-deps check"),
+        );
+        cargo.masquerade_as_nightly_cargo(&[
+            "fine-grain-locking",
+            "ohm-shared-registry-cache",
+            "ohm-reuse-built-deps",
+        ]);
+        if lock_shared_registry {
+            cargo.env("CARGO_BUILD_BUILD_DIR", &build_directory);
+        }
+        let mut child = cargo
+            .build_command()
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("concurrent check should start");
+        let mut stderr = BufReader::new(
+            child
+                .stderr
+                .take()
+                .expect("concurrent check should expose stderr"),
+        );
+        let expected_package = if lock_shared_registry {
+            "changing"
+        } else {
+            "foo"
+        };
+        let mut output = String::new();
+        let mut line = String::new();
+        let mut waited_for_unit_lock = false;
+
+        while stderr
+            .read_line(&mut line)
+            .expect("concurrent check output should be readable")
+            != 0
+        {
+            output.push_str(&line);
+            if line.contains(&format!("waiting for file lock on {expected_package} (")) {
+                waited_for_unit_lock = true;
+                break;
+            }
+            line.clear();
+        }
+
+        std::fs::write(&fingerprint, original_fingerprint)
+            .expect("fixture should restore the complete fingerprint");
+        drop(lock);
+        stderr
+            .read_to_string(&mut output)
+            .expect("remaining check output should be readable");
+        let status = child.wait().expect("concurrent check should finish");
+
+        assert!(
+            waited_for_unit_lock,
+            "fingerprint must not be read while its writer holds the unit lock: {output}"
+        );
+        assert!(status.success(), "concurrent check failed: {output}");
+    }
+}
+
+#[cargo_test]
+fn ohm_reuses_test_built_registry_dependencies_with_unrelated_profile_overrides() {
+    Package::new("stable", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+    Package::new("changing", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 23 }")
+        .publish();
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2021"
+
+                [dependencies]
+                changing = "1.0.0"
+                stable = "1.0.0"
+
+                [profile.test.package.changing]
+                opt-level = 1
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { changing::value() + stable::value() }",
+        )
+        .build();
+
+    p.cargo("test --no-run").run();
+    p.cargo("-Zohm-reuse-built-deps check -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[FRESH] stable v1.0.0")
+        .with_stderr_contains("[CHECKING] changing v1.0.0")
+        .with_stderr_does_not_contain("[CHECKING] stable v1.0.0")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_defaults_reuse_compatible_test_built_registry_dependencies_in_shared_builds() {
+    if !ohm_compiler_supports_defaults() {
+        return;
+    }
+
+    Package::new("stable", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+    Package::new("changing", "1.0.0")
+        .feature("development", &[])
+        .file("src/lib.rs", "pub fn value() -> u32 { 23 }")
+        .publish();
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2021"
+
+                [dependencies]
+                changing = "1.0.0"
+                stable = "1.0.0"
+
+                [dev-dependencies]
+                changing = { version = "1.0.0", features = ["development"] }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { changing::value() + stable::value() }",
+        )
+        .build();
+    let build_directory = p.root().join("shared-build");
+
+    p.cargo("test --no-run")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .env("__CARGO_OHM_DEFAULTS", "yes")
+        .env("CARGO_BUILD_BUILD_DIR", &build_directory)
+        .run();
+    assert!(
+        build_directory.join(".ohm-built-registry-ready").is_file(),
+        "test-built registry artifacts must be discoverable by the following check",
+    );
+
+    p.cargo("check -v")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .env("__CARGO_OHM_DEFAULTS", "yes")
+        .env("CARGO_BUILD_BUILD_DIR", &build_directory)
+        .with_stderr_contains("[FRESH] stable v1.0.0")
+        .with_stderr_contains("[CHECKING] changing v1.0.0")
+        .with_stderr_does_not_contain("[CHECKING] stable v1.0.0")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_reuses_fresh_registry_dependencies_when_another_loses_cached_diagnostics() {
+    Package::new("stable", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+    Package::new("warning-leaf", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { let unused = 1; 23 }")
+        .publish();
+    Package::new("warning-middle", "1.0.0")
+        .dep("warning-leaf", "1.0.0")
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { warning_leaf::value() }",
+        )
+        .publish();
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2021"
+
+                [dependencies]
+                stable = "1.0.0"
+                warning-middle = "1.0.0"
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { stable::value() + warning_middle::value() }",
+        )
+        .build();
+
+    p.cargo("build")
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("RUSTFLAGS", "-Zfuture-incompat-test")
+        .run();
+    let cached_messages = p
+        .glob("target/debug/build/warning-leaf/*/fingerprint/output-lib-warning_leaf")
+        .next()
+        .expect("registry compiler messages")
+        .expect("existing compiler message path");
+    std::fs::remove_file(cached_messages).expect("remove only cached compiler diagnostics");
+
+    p.cargo("-Zohm-reuse-built-deps check --future-incompat-report -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("RUSTFLAGS", "-Zfuture-incompat-test")
+        .with_stderr_contains("[FRESH] stable v1.0.0")
+        .with_stderr_contains("[CHECKING] warning-leaf v1.0.0")
+        .with_stderr_contains("[CHECKING] warning-middle v1.0.0")
+        .with_stderr_contains(
+            "[WARNING] the following packages contain code that will be rejected by a future version of Rust: warning-leaf v1.0.0",
+        )
+        .with_stderr_does_not_contain("[CHECKING] stable v1.0.0")
         .run();
 }
 
@@ -691,6 +1428,74 @@ fn built_registry_project_with_dylib() -> (Project, std::path::PathBuf) {
 }
 
 #[cargo_test]
+fn ohm_built_registry_dependency_reuse_revalidates_shared_driver_search_directories() {
+    Package::new("leaf", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+    Package::new("dependency", "1.0.0")
+        .dep("leaf", "1.0.0")
+        .file(
+            "src/lib.rs",
+            "extern crate leaf; pub fn value() -> u32 { leaf::value() }",
+        )
+        .publish();
+
+    let (p, search_directory) = built_registry_project_with_dylib();
+
+    let mut expected_driver = None;
+    for package in ["leaf", "dependency"] {
+        let provenance_path = p
+            .glob(&format!(
+                "target/debug/build/{package}/*/fingerprint/ohm-message-provenance-lib-{package}"
+            ))
+            .next()
+            .expect("registry compiler provenance")
+            .expect("existing registry compiler provenance");
+        let provenance = serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(provenance_path).expect("read registry compiler provenance"),
+        )
+        .expect("parse registry compiler provenance");
+
+        assert!(
+            provenance["compiler_search_directories"]
+                .as_array()
+                .expect("compiler search directories")
+                .iter()
+                .any(|directory| {
+                    directory.as_str().is_some_and(|directory| {
+                        std::path::Path::new(directory) == search_directory
+                    })
+                }),
+            "every registry unit must record the same authenticated loader directory",
+        );
+        expected_driver = Some(std::path::PathBuf::from(
+            provenance["compiler_driver"]["path"]
+                .as_str()
+                .expect("actual compiler driver path"),
+        ));
+    }
+
+    let expected_driver = expected_driver.expect("registry units share a compiler driver");
+    let shadow = search_directory.join(
+        expected_driver
+            .file_name()
+            .expect("actual compiler driver filename"),
+    );
+    std::fs::write(&shadow, "opaque replacement compiler implementation")
+        .expect("add a different compiler driver to the shared search directory");
+
+    let mut check = p.cargo("-Zohm-reuse-built-deps check");
+    check
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[CHECKING] leaf v1.0.0");
+    if cfg!(target_os = "macos") {
+        check.run();
+    } else {
+        check.with_status(101).run();
+    }
+}
+
+#[cargo_test]
 fn ohm_built_registry_dependency_reuse_rejects_cargo_generated_driver_shadows() {
     Package::new("dependency", "1.0.0")
         .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
@@ -840,6 +1645,216 @@ fn ohm_built_registry_dependency_reuse_preserves_cold_checks() {
 [FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
 
 "#]])
+        .run();
+}
+
+#[cargo_test]
+fn ohm_reuses_fresh_built_workspace_members_during_checks() {
+    let project = ohm_workspace_project();
+
+    project
+        .cargo("-Zohm-reuse-built-deps build -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .run();
+
+    let output = project
+        .cargo("-Zohm-reuse-built-deps check -p application -v --message-format=json")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[FRESH] dependency v1.0.0")
+        .with_stderr_contains("[FRESH] local v1.0.0 ([ROOT]/foo/local)")
+        .with_stderr_contains("[CHECKING] application v0.0.1 ([ROOT]/foo/application)")
+        .with_stderr_does_not_contain("[CHECKING] local v1.0.0")
+        .with_stderr_does_not_contain("[COMPILING]")
+        .run();
+
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 Cargo output");
+    let artifact = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON Cargo message"))
+        .find(|message| {
+            message["reason"] == "compiler-artifact" && message["target"]["name"] == "local"
+        })
+        .expect("promoted workspace artifact");
+    let filenames = artifact["filenames"]
+        .as_array()
+        .expect("promoted workspace artifact filenames");
+    assert_eq!(artifact["fresh"], true);
+    assert!(!filenames.is_empty(), "missing workspace metadata");
+    assert!(
+        filenames.iter().all(|filename| filename
+            .as_str()
+            .is_some_and(|path| path.ends_with(".rmeta"))),
+        "a promoted workspace dependency must retain check-mode JSON: {artifact}",
+    );
+}
+
+#[cargo_test]
+fn ohm_defaults_reuse_test_built_workspace_members_in_shared_builds() {
+    if !ohm_compiler_supports_defaults() {
+        return;
+    }
+
+    let project = ohm_workspace_project();
+    let build_directory = project.root().join("shared-build");
+
+    project
+        .cargo("test --no-run -p application")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .env("__CARGO_OHM_DEFAULTS", "yes")
+        .env("CARGO_BUILD_BUILD_DIR", &build_directory)
+        .run();
+
+    project
+        .cargo("check -p application -v")
+        .masquerade_as_nightly_cargo(&["ohm-defaults"])
+        .env("__CARGO_OHM_DEFAULTS", "yes")
+        .env("CARGO_BUILD_BUILD_DIR", &build_directory)
+        .with_stderr_contains("[FRESH] dependency v1.0.0")
+        .with_stderr_contains("[FRESH] local v1.0.0 ([ROOT]/foo/local)")
+        .with_stderr_contains("[CHECKING] application v0.0.1 ([ROOT]/foo/application)")
+        .with_stderr_does_not_contain("[CHECKING] local v1.0.0")
+        .with_stderr_does_not_contain("[COMPILING]")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_reused_workspace_members_preserve_cached_warnings() {
+    let project = ohm_workspace_project();
+    project.change_file(
+        "local/src/lib.rs",
+        "fn unused() {}\npub fn value() -> u32 { dependency::value() }",
+    );
+
+    project
+        .cargo("-Zohm-reuse-built-deps build -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .run();
+
+    project
+        .cargo("-Zohm-reuse-built-deps check -p application -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[FRESH] local v1.0.0 ([ROOT]/foo/local)")
+        .with_stderr_contains("[WARNING] function `unused` is never used")
+        .with_stderr_does_not_contain("[CHECKING] local v1.0.0")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_rechecks_changed_workspace_members_instead_of_reusing_stale_builds() {
+    let project = ohm_workspace_project();
+
+    project
+        .cargo("-Zohm-reuse-built-deps build -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .run();
+    project.change_file(
+        "local/src/lib.rs",
+        "pub fn value() -> u32 { dependency::value() + 1 }",
+    );
+
+    project
+        .cargo("-Zohm-reuse-built-deps check -p application -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[FRESH] dependency v1.0.0")
+        .with_stderr_contains("[CHECKING] local v1.0.0 ([ROOT]/foo/local)")
+        .with_stderr_contains("[CHECKING] application v0.0.1 ([ROOT]/foo/application)")
+        .with_stderr_does_not_contain("[COMPILING]")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_rechecks_workspace_members_with_compiler_wrappers() {
+    let project = ohm_workspace_project();
+
+    project
+        .cargo("-Zohm-reuse-built-deps build -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .env("RUSTC_WORKSPACE_WRAPPER", tools::echo_wrapper())
+        .run();
+
+    project
+        .cargo("-Zohm-reuse-built-deps check -p application -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .env("RUSTC_WORKSPACE_WRAPPER", tools::echo_wrapper())
+        .with_stderr_contains("[FRESH] dependency v1.0.0")
+        .with_stderr_contains("[CHECKING] local v1.0.0 ([ROOT]/foo/local)")
+        .with_stderr_contains("WRAPPER CALLED: rustc --crate-name local [..]")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_rechecks_workspace_members_with_local_build_scripts() {
+    let project = ohm_workspace_project();
+    project.change_file(
+        "local/build.rs",
+        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }",
+    );
+
+    project
+        .cargo("-Zohm-reuse-built-deps build -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .run();
+
+    project
+        .cargo("-Zohm-reuse-built-deps check -p application -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[FRESH] dependency v1.0.0")
+        .with_stderr_contains("[CHECKING] local v1.0.0 ([ROOT]/foo/local)")
+        .with_stderr_does_not_contain("[COMPILING] local v1.0.0")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_rechecks_workspace_members_with_external_path_dependencies() {
+    let project = ohm_workspace_project();
+    project.change_file(
+        "Cargo.toml",
+        r#"
+            [workspace]
+            members = ["application", "local"]
+            exclude = ["external"]
+            resolver = "2"
+        "#,
+    );
+    project.change_file(
+        "local/Cargo.toml",
+        r#"
+            [package]
+            name = "local"
+            version = "1.0.0"
+            edition = "2021"
+
+            [dependencies]
+            dependency = "1.0.0"
+            external = { path = "../external" }
+        "#,
+    );
+    project.change_file(
+        "local/src/lib.rs",
+        "pub fn value() -> u32 { dependency::value() + external::value() }",
+    );
+    project.change_file(
+        "external/Cargo.toml",
+        r#"
+            [package]
+            name = "external"
+            version = "1.0.0"
+            edition = "2021"
+        "#,
+    );
+    project.change_file("external/src/lib.rs", "pub fn value() -> u32 { 1 }");
+
+    project
+        .cargo("-Zohm-reuse-built-deps build -p application")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .run();
+
+    project
+        .cargo("-Zohm-reuse-built-deps check -p application -v")
+        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+        .with_stderr_contains("[FRESH] dependency v1.0.0")
+        .with_stderr_contains("[CHECKING] external v1.0.0 ([ROOT]/foo/external)")
+        .with_stderr_contains("[CHECKING] local v1.0.0 ([ROOT]/foo/local)")
         .run();
 }
 
@@ -1843,13 +2858,16 @@ fn ohm_built_registry_dependency_reuse_rechecks_untrusted_procedural_macro_envir
     let p = ohm_registry_project();
 
     p.cargo("build").env("OHM_MACRO_MODE", "allow").run();
-    p.cargo("-Zohm-reuse-built-deps check")
-        .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
-        .env("OHM_MACRO_MODE", "deny")
-        .with_status(101)
-        .with_stderr_contains("[CHECKING] dependency v1.0.0")
-        .with_stderr_contains("[ERROR] the procedural macro observed changed environment")
-        .run();
+    for trust in ["audited", "all"] {
+        p.cargo("-Zohm-reuse-built-deps check")
+            .masquerade_as_nightly_cargo(&["ohm-reuse-built-deps"])
+            .env("CARGO_UNSTABLE_OHM_PROC_MACRO_TRUST", trust)
+            .env("OHM_MACRO_MODE", "deny")
+            .with_status(101)
+            .with_stderr_contains("[CHECKING] dependency v1.0.0")
+            .with_stderr_contains("[ERROR] the procedural macro observed changed environment")
+            .run();
+    }
 }
 
 #[cargo_test]
