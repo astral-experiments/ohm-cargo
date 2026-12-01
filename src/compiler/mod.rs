@@ -328,7 +328,7 @@ fn make_failed_scrape_diagnostic(
     )
 }
 
-const RELINK_CACHE_VERSION: u32 = 3;
+const RELINK_CACHE_VERSION: u32 = 5;
 
 #[derive(Hash, serde::Deserialize, serde::Serialize)]
 struct RelinkCacheFile {
@@ -348,7 +348,7 @@ struct RelinkCacheManifest {
     version: u32,
     rlink: RelinkCacheFile,
     executable: RelinkCacheObject,
-    objects: Vec<RelinkCacheObject>,
+    objects: Vec<RelinkCacheFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unused_extern_names: Option<Vec<String>>,
 }
@@ -371,16 +371,19 @@ struct RelinkCachePaths {
     rlink: PathBuf,
     executable: PathBuf,
     manifest: PathBuf,
+    objects: PathBuf,
 }
 
 impl RelinkCachePaths {
     fn new(executable: PathBuf) -> Self {
         let rlink = executable.with_extension("rlink");
         let manifest = executable.with_extension("rlink-cache.json");
+        let objects = executable.with_extension("rlink-objects");
         Self {
             rlink,
             executable,
             manifest,
+            objects,
         }
     }
 
@@ -392,69 +395,83 @@ impl RelinkCachePaths {
         manifest.version == RELINK_CACHE_VERSION
             && manifest.rlink.path == self.rlink
             && manifest.executable.path == self.executable
+            && self.has_object_directory()
             && !manifest.objects.is_empty()
             && file_matches(&manifest.rlink)
             && object_matches(&manifest.executable)
-            && manifest.objects.iter().all(object_matches)
+            && manifest.objects.iter().all(file_matches)
     }
 
-    fn initialize(&self) -> CargoResult<()> {
+    fn initialize(
+        &self,
+        unused_externs: Option<&std::collections::BTreeSet<InternedString>>,
+    ) -> CargoResult<()> {
         let mut objects = Vec::new();
         for path in self.codegen_temps()? {
             match path.extension().and_then(OsStr::to_str) {
-                Some("o" | "obj") => objects.push(cached_object(path)?),
+                Some("o" | "obj") => objects.push(cached_file(path)?),
                 Some("bc") => paths::remove_file(&path)?,
                 _ => {}
             }
         }
         objects.sort_by(|left, right| left.path.cmp(&right.path));
         if objects.is_empty() {
-            anyhow::bail!(
-                "rustc produced no reusable object files for `{}`",
-                self.rlink.display()
-            );
+            // A successful wrapper invocation may intentionally skip compilation.
+            // The cache was invalidated before running rustc, so leave it absent.
+            return Ok(());
         }
         let manifest = RelinkCacheManifest {
             version: RELINK_CACHE_VERSION,
             rlink: cached_file(self.rlink.clone())?,
             executable: cached_object(self.executable.clone())?,
             objects,
-            unused_extern_names: None,
+            unused_extern_names: unused_externs.map(|unused_externs| {
+                unused_externs
+                    .iter()
+                    .map(|unused_extern| unused_extern.as_str().to_owned())
+                    .collect()
+            }),
         };
         self.write_manifest(manifest)
     }
 
+    fn has_object_directory(&self) -> bool {
+        self.objects
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir())
+    }
+
     fn codegen_temps(&self) -> CargoResult<Vec<PathBuf>> {
-        let object_prefix = self
-            .rlink
-            .file_stem()
-            .ok_or_else(|| internal("cached rlink path has no file stem"))?
-            .to_string_lossy();
-        let parent = self
-            .rlink
-            .parent()
-            .ok_or_else(|| internal("cached rlink path has no parent"))?;
-        Ok(fs::read_dir(parent)?
+        if !self.has_object_directory() {
+            return Ok(Vec::new());
+        }
+        let entries = match fs::read_dir(&self.objects) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(entries
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| {
-                let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
-                    return false;
-                };
-                file_name.starts_with(&format!("{object_prefix}."))
-                    && matches!(
-                        path.extension().and_then(OsStr::to_str),
-                        Some("bc" | "o" | "obj")
-                    )
+                matches!(
+                    path.extension().and_then(OsStr::to_str),
+                    Some("bc" | "o" | "obj")
+                )
             })
             .collect())
     }
 
     fn clear_codegen_temps(&self) -> CargoResult<()> {
-        for path in self.codegen_temps()? {
-            paths::remove_file(&path)?;
+        // rustc recreates this private directory on demand. Remove the entry
+        // itself so a saved symlink cannot redirect cleanup or the next build.
+        match fs::symlink_metadata(&self.objects) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&self.objects)
+                .with_context(|| format!("failed to clear `{}`", self.objects.display())),
+            Ok(_) => paths::remove_file(&self.objects),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
         }
-        Ok(())
     }
 
     fn refresh_executable(&self) -> CargoResult<()> {
@@ -493,14 +510,48 @@ impl RelinkCachePaths {
         Some(checked.manifest)
     }
 
-    fn invalidate(&self) {
-        if self.manifest.exists()
-            && let Err(error) = paths::remove_file(&self.manifest)
+    fn proves_unused_extern(&self, extern_name: InternedString) -> bool {
+        self.unused_extern_names()
+            .is_some_and(|unused_externs| unused_externs.contains(&extern_name))
+    }
+
+    fn unused_extern_names(&self) -> Option<HashSet<InternedString>> {
+        let Some(manifest) = self.read_manifest() else {
+            return None;
+        };
+
+        if manifest.version != RELINK_CACHE_VERSION
+            || manifest.executable.path != self.executable
+            || !object_matches(&manifest.executable)
         {
-            debug!(
-                "failed to invalidate relink cache `{}`: {error}",
-                self.manifest.display()
-            );
+            return None;
+        }
+
+        Some(
+            manifest
+                .unused_extern_names?
+                .into_iter()
+                .map(InternedString::from)
+                .collect(),
+        )
+    }
+
+    fn invalidate(&self) -> CargoResult<()> {
+        match paths::remove_file(&self.manifest) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error).with_context(|| {
+                format!(
+                    "failed to invalidate relink cache `{}`",
+                    self.manifest.display()
+                )
+            }),
         }
     }
 }
@@ -517,9 +568,8 @@ fn cached_file(path: PathBuf) -> CargoResult<RelinkCacheFile> {
 }
 
 fn file_matches(expected: &RelinkCacheFile) -> bool {
-    cached_file(expected.path.clone())
-        .map(|actual| actual.blake3 == expected.blake3)
-        .unwrap_or(false)
+    fs::symlink_metadata(&expected.path).is_ok_and(|metadata| metadata.is_file())
+        && cached_file(expected.path.clone()).is_ok_and(|actual| actual.blake3 == expected.blake3)
 }
 
 fn cached_object(path: PathBuf) -> CargoResult<RelinkCacheObject> {
@@ -549,6 +599,242 @@ fn object_matches(expected: &RelinkCacheObject) -> bool {
             actual.len == expected.len && actual.modified_nanos == expected.modified_nanos
         })
         .unwrap_or(false)
+}
+
+/// Finds an unused-self-library candidate that cannot be linked transitively.
+///
+/// Cargo permits development-dependency cycles, so a package library can still be
+/// linked through another dependency even when its direct `--extern` is unused.
+fn unused_integration_self_dependency(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> Option<(UnitIndex, InternedString)> {
+    if !build_runner.bcx.gctx.cli_unstable().ohm_defaults()
+        || unit.mode != CompileMode::Test
+        || !unit.target.is_test()
+        || build_runner.bcx.build_config.primary_unit_rustc.is_some()
+        || matches!(unit.kind, CompileKind::Target(CompileTarget::Json { .. }))
+        || build_runner.compilation.target_linker(unit.kind).is_some()
+        || !build_runner
+            .bcx
+            .rustc()
+            .supports_transparent_unused_externs(build_runner.bcx.gctx)
+        || has_opaque_integration_linker_flags(build_runner, unit)
+    {
+        return None;
+    }
+
+    let dependencies = build_runner.unit_deps(unit);
+    let mut self_dependencies = dependencies.iter().enumerate().filter(|(_, dependency)| {
+        dependency.unit.pkg.package_id() == unit.pkg.package_id()
+            && dependency.unit.mode == CompileMode::Build
+            && dependency.unit.target.is_lib()
+            && !dependency.unit.artifact.is_true()
+            && dependency.manifest_deps.0.is_none()
+            && !dependency.nounused
+            && dependency
+                .unit
+                .target
+                .rustc_crate_types()
+                .iter()
+                .all(|crate_type| matches!(crate_type, CrateType::Lib | CrateType::Rlib))
+    });
+    let (self_index, self_dependency) = self_dependencies.next()?;
+    if self_dependencies.next().is_some() {
+        return None;
+    }
+
+    let mut pending = dependencies
+        .iter()
+        .enumerate()
+        .filter(|(index, dependency)| *index != self_index && dependency.unit.target.is_linkable())
+        .map(|(_, dependency)| dependency.unit.clone())
+        .collect::<Vec<_>>();
+    let mut visited = HashSet::default();
+    while let Some(dependency) = pending.pop() {
+        if dependency.pkg.package_id() == unit.pkg.package_id() && dependency.target.is_lib() {
+            return None;
+        }
+        if visited.insert(dependency.clone()) {
+            pending.extend(
+                build_runner
+                    .unit_deps(&dependency)
+                    .iter()
+                    .filter(|dependency| dependency.unit.target.is_linkable())
+                    .map(|dependency| dependency.unit.clone()),
+            );
+        }
+    }
+
+    Some((
+        build_runner.bcx.unit_to_index[&self_dependency.unit],
+        self_dependency.extern_crate_name,
+    ))
+}
+
+/// Finds workspace libraries that cannot contribute to this test executable.
+///
+/// An unused direct `--extern` is insufficient: the same package may still be
+/// linked through a different, actually used dependency. Walk only the roots
+/// which the previous compiler invocation did not prove unused, then reject
+/// every candidate package reachable from one of those roots. Comparing package
+/// identities also rules out alternate features, profiles, and renamed edges.
+fn unused_integration_workspace_dependencies(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    unused_extern_names: &HashSet<InternedString>,
+) -> (HashSet<UnitIndex>, HashMap<UnitIndex, Vec<UnitHash>>) {
+    let dependencies = build_runner.unit_deps(unit);
+    let mut pending = dependencies
+        .iter()
+        .filter(|dependency| {
+            dependency.unit.target.is_linkable()
+                && !unused_extern_names.contains(&dependency.extern_crate_name)
+        })
+        .map(|dependency| dependency.unit.clone())
+        .collect::<Vec<_>>();
+    let mut reachable_units = HashSet::default();
+    let mut reachable_packages = HashSet::default();
+
+    while let Some(dependency) = pending.pop() {
+        if reachable_units.insert(dependency.clone()) {
+            reachable_packages.insert(dependency.pkg.package_id());
+            pending.extend(
+                build_runner
+                    .unit_deps(&dependency)
+                    .iter()
+                    .filter(|dependency| dependency.unit.target.is_linkable())
+                    .map(|dependency| dependency.unit.clone()),
+            );
+        }
+    }
+
+    let reachable_build_scripts = reachable_units
+        .iter()
+        .filter_map(|dependency| build_runner.build_scripts.get(dependency))
+        .flat_map(|scripts| scripts.to_link.iter().map(|(_, metadata)| *metadata))
+        .collect::<HashSet<_>>();
+    let mut unused_dependencies = HashSet::default();
+    let mut exclusive_build_scripts = HashMap::default();
+
+    for dependency in dependencies.iter().filter(|dependency| {
+        let package_id = dependency.unit.pkg.package_id();
+
+        package_id != unit.pkg.package_id()
+            && build_runner.bcx.ws.is_member_id(package_id)
+            && dependency.unit.kind == unit.kind
+            && dependency.unit.mode == CompileMode::Build
+            && dependency.unit.target.is_lib()
+            && !dependency.unit.artifact.is_true()
+            && !dependency.nounused
+            && dependency.manifest_deps.0.is_some()
+            && dependency.extern_crate_name.as_str() == dependency.unit.target.crate_name()
+            && dependency.unit.pkg.manifest().links().is_none()
+            && build_runner
+                .find_build_script_units(&dependency.unit)
+                .is_none()
+            && !has_opaque_integration_linker_flags(build_runner, &dependency.unit)
+            && dependency
+                .unit
+                .target
+                .rustc_crate_types()
+                .iter()
+                .all(|crate_type| matches!(crate_type, CrateType::Lib | CrateType::Rlib))
+            && unused_extern_names.contains(&dependency.extern_crate_name)
+            && !reachable_packages.contains(&package_id)
+            && dependencies
+                .iter()
+                .filter(|other| other.unit.pkg.package_id() == package_id)
+                .count()
+                == 1
+    }) {
+        let index = build_runner.bcx.unit_to_index[&dependency.unit];
+        unused_dependencies.insert(index);
+
+        if let Some(scripts) = build_runner.build_scripts.get(&dependency.unit) {
+            let exclusive_scripts = scripts
+                .to_link
+                .iter()
+                .map(|(_, metadata)| *metadata)
+                .filter(|metadata| !reachable_build_scripts.contains(metadata))
+                .collect::<Vec<_>>();
+            if !exclusive_scripts.is_empty() {
+                exclusive_build_scripts.insert(index, exclusive_scripts);
+            }
+        }
+    }
+
+    (unused_dependencies, exclusive_build_scripts)
+}
+
+/// Whether user-controlled compiler arguments can add untracked linker inputs.
+fn has_opaque_integration_linker_flags(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    let arguments = unit
+        .profile
+        .rustflags
+        .iter()
+        .map(|argument| argument.as_str())
+        .chain(
+            build_runner
+                .bcx
+                .extra_args_for(unit)
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        )
+        .chain(unit.rustflags.iter().map(String::as_str));
+    let mut arguments = arguments.peekable();
+
+    while let Some(argument) = arguments.next() {
+        if argument.starts_with('@')
+            || argument == "-l"
+            || argument.starts_with("-l")
+            || argument == "-L"
+            || argument.starts_with("-L")
+            || argument == "--extern"
+            || argument.starts_with("--extern=")
+            || argument == "--library-path"
+            || argument.starts_with("--library-path=")
+        {
+            return true;
+        }
+
+        let codegen_option = if argument == "-C" || argument == "--codegen" {
+            arguments.next()
+        } else {
+            argument
+                .strip_prefix("-C")
+                .or_else(|| argument.strip_prefix("--codegen="))
+        };
+        if codegen_option.is_some_and(|option| {
+            option.split_once('=').is_some_and(|(name, _)| {
+                matches!(
+                    name,
+                    "link-arg" | "link_arg" | "link-args" | "link_args" | "linker"
+                )
+            })
+        }) {
+            return true;
+        }
+
+        let unstable_option = if argument == "-Z" {
+            arguments.next()
+        } else {
+            argument.strip_prefix("-Z")
+        };
+        if unstable_option.is_some_and(|option| {
+            option.split_once('=').is_some_and(|(name, _)| {
+                matches!(
+                    name,
+                    "pre-link-arg" | "pre_link_arg" | "pre-link-args" | "pre_link_args"
+                )
+            })
+        }) {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Creates a unit of work invoking `rustc` for building the `unit`.
@@ -591,12 +877,31 @@ fn rustc(
         })
         .map(|dep| build_runner.bcx.unit_to_index[&dep.unit])
         .collect::<HashSet<_>>();
-    if relink_cache.is_some() {
-        // `link-only` normally removes its codegen objects. Saving temporaries
-        // keeps the objects referenced by the cached `.rlink` available for a
-        // later invocation.
-        rustc.arg("-C").arg("save-temps=yes");
-        rustc.arg("-Z").arg("no-link");
+    let unused_integration_dependency = unused_integration_self_dependency(build_runner, unit);
+    let workspace_integration_proof = unused_integration_dependency
+        .and_then(|_| relink_cache.as_ref())
+        .and_then(RelinkCachePaths::unused_extern_names);
+    let (mut unused_workspace_dependencies, workspace_build_scripts) = workspace_integration_proof
+        .as_ref()
+        .map(|unused_extern_names| {
+            unused_integration_workspace_dependencies(build_runner, unit, unused_extern_names)
+        })
+        .unwrap_or_default();
+    if let Some((dependency, extern_name)) = unused_integration_dependency
+        && workspace_integration_proof
+            .as_ref()
+            .is_some_and(|unused_extern_names| unused_extern_names.contains(&extern_name))
+    {
+        unused_workspace_dependencies.insert(dependency);
+    }
+    if let Some(cache) = &relink_cache {
+        // Preserve the codegen objects referenced by the cached `.rlink`, and
+        // keep them outside the dependency search directory while completing
+        // the initial link.
+        rustc.arg("-Z").arg("emit-rlink");
+        let mut temps_dir = OsString::from("temps-dir=");
+        temps_dir.push(&cache.objects);
+        rustc.arg("-Z").arg(temps_dir);
     }
 
     // Prepare the native lib state (extra `-L` and `-l` flags).
@@ -687,6 +992,45 @@ fn rustc(
             .is_some_and(|fingerprint| fingerprint.is_early_cutoff_candidate());
 
     return Ok(Work::new(move |state| {
+        let unused_integration_dependency = unused_integration_dependency.filter(|_| {
+            let Some(build_scripts) = build_scripts.as_ref() else {
+                return true;
+            };
+            let script_outputs = build_script_outputs.lock().unwrap();
+            build_scripts
+                .to_link
+                .iter()
+                .filter(|(package_id, _)| *package_id == current_id)
+                .all(|(_, metadata)| {
+                    script_outputs.get(*metadata).is_some_and(|output| {
+                        output.library_paths.is_empty()
+                            && output.library_links.is_empty()
+                            && !output
+                                .linker_args
+                                .iter()
+                                .any(|(link_target, _)| link_target.applies_to(&target, mode))
+                    })
+                })
+        });
+        if unused_integration_dependency.is_some() && !workspace_build_scripts.is_empty() {
+            let script_outputs = build_script_outputs.lock().unwrap();
+            unused_workspace_dependencies.retain(|dependency| {
+                workspace_build_scripts
+                    .get(dependency)
+                    .is_none_or(|scripts| {
+                        scripts.iter().all(|metadata| {
+                            script_outputs.get(*metadata).is_some_and(|output| {
+                                output.library_paths.is_empty()
+                                    && output.library_links.is_empty()
+                                    && !output.linker_args.iter().any(|(link_target, _)| {
+                                        link_target.applies_to(&target, mode)
+                                    })
+                            })
+                        })
+                    })
+            });
+        }
+
         if let Some(ref fp) = fingerprint {
             tracing::info!(
                 "early cutoff check for {}: fs_status={:?}, outputs={:?}",
@@ -698,18 +1042,31 @@ fn rustc(
                     .collect::<Vec<_>>()
             );
 
-            if can_skip_compilation && fingerprint::can_skip_due_to_early_cutoff(fp) {
-                let mut essential_outputs = Vec::new();
-                for output in outputs.iter() {
-                    let is_dsym = output
-                        .path
-                        .to_str()
-                        .map(|s| s.ends_with(".dSYM"))
-                        .unwrap_or(false);
-                    if !is_dsym {
-                        essential_outputs.push(output);
-                    }
-                }
+            let skip_unused_integration_dependency =
+                unused_integration_dependency.is_some_and(|(dependency, extern_name)| {
+                    fingerprint::can_skip_unused_integration_dependency(fp, dependency)
+                        && relink_cache
+                            .as_ref()
+                            .is_some_and(|cache| cache.proves_unused_extern(extern_name))
+                });
+            let skip_unused_workspace_dependencies = unused_integration_dependency.is_some()
+                && fingerprint::can_skip_unused_workspace_integration_dependencies(
+                    fp,
+                    &unused_workspace_dependencies,
+                )
+                && relink_cache.as_ref().is_some_and(|cache| {
+                    cache.unused_extern_names() == workspace_integration_proof
+                });
+            let skip_unused_integration_dependency =
+                skip_unused_integration_dependency || skip_unused_workspace_dependencies;
+
+            if (can_skip_compilation && fingerprint::can_skip_due_to_early_cutoff(fp))
+                || skip_unused_integration_dependency
+            {
+                let essential_outputs = outputs
+                    .iter()
+                    .filter(|output| output.flavor != FileFlavor::DebugInfo)
+                    .collect::<Vec<_>>();
                 let all_outputs_exist = !essential_outputs.is_empty()
                     && essential_outputs.iter().all(|o| o.path.exists());
                 if all_outputs_exist {
@@ -738,6 +1095,9 @@ fn rustc(
                                 e
                             );
                         }
+                    }
+                    if skip_unused_integration_dependency && let Some(cache) = &relink_cache {
+                        cache.refresh_executable()?;
                     }
                     tracing::info!(
                         "early cutoff: skipping compilation of {} (all deps unchanged)",
@@ -773,7 +1133,7 @@ fn rustc(
             tracing::info!("relink-only: reusing cached codegen for {unit_name}");
         } else {
             if let Some(cache) = &relink_cache {
-                cache.invalidate();
+                cache.invalidate()?;
                 cache.clear_codegen_temps()?;
             }
             output_options.prepare_for_compiler();
@@ -968,28 +1328,10 @@ fn rustc(
         // Exec should never return with success *and* generate an error.
         debug_assert_eq!(output_options.errors_seen, 0);
 
-        if let (Some(cache), Some(link_only)) = (&relink_cache, &link_only) {
-            state.running(link_only);
-            exec.exec(
-                link_only,
-                package_id,
-                &target,
-                mode,
-                &mut |line| on_stdout_line(state, line, package_id, &target),
-                &mut |line| {
-                    on_stderr_line(
-                        state,
-                        line,
-                        package_id,
-                        &manifest,
-                        &target,
-                        &mut output_options,
-                    )
-                },
-            )
-            .map_err(verbose_if_simple_exit_code)
-            .with_context(|| format!("could not link `{unit_name}` from fresh codegen"))?;
-            cache.initialize()?;
+        if let Some(cache) = &relink_cache {
+            let unused_externs =
+                unused_integration_dependency.and_then(|_| state.recorded_unused_externs());
+            cache.initialize(unused_externs.as_ref())?;
         }
 
         if rustc_dep_info_loc.exists() {
@@ -2883,15 +3225,32 @@ fn on_stderr_line_inner(
     }
 
     #[derive(serde::Deserialize)]
+    struct CompilerNotification<'a> {
+        #[serde(rename = "$message_type")]
+        message_type: &'a str,
+    }
+
+    #[derive(serde::Deserialize)]
     struct UnusedExterns {
         unused_extern_names: std::collections::BTreeSet<InternedString>,
     }
-    if let Ok(uext) = serde_json::from_str::<UnusedExterns>(compiler_message.get()) {
-        trace!(
-            "obtained unused externs list from rustc: `{:?}`",
-            uext.unused_extern_names
-        );
-        state.unused_externs(uext.unused_extern_names);
+    if let Ok(notification) =
+        serde_json::from_str::<CompilerNotification<'_>>(compiler_message.get())
+        && notification.message_type == "unused_extern"
+    {
+        match serde_json::from_str::<UnusedExterns>(compiler_message.get()) {
+            Ok(unused_externs) => {
+                trace!(
+                    "obtained unused externs list from rustc: `{:?}`",
+                    unused_externs.unused_extern_names
+                );
+                state.unused_externs(unused_externs.unused_extern_names);
+            }
+            Err(error) => {
+                debug!("rustc reported malformed unused externs; disabling reuse: {error}");
+                state.invalid_unused_externs();
+            }
+        }
         return Ok(true);
     }
 
@@ -3185,18 +3544,19 @@ mod relink_cache_tests {
     fn incomplete_object_list_invalidates_relink_manifest() -> CargoResult<()> {
         let dir = tempfile::tempdir()?;
         let cache = RelinkCachePaths::new(dir.path().join("app"));
+        fs::create_dir(&cache.objects)?;
         fs::write(&cache.rlink, b"recipe")?;
         fs::write(&cache.executable, b"exe")?;
-        for name in ["app.a.o", "app.b.o"] {
-            fs::write(dir.path().join(name), b"codegen")?;
+        for name in ["a.o", "b.o"] {
+            fs::write(cache.objects.join(name), b"codegen")?;
         }
-        cache.initialize()?;
+        cache.initialize(None)?;
         assert!(cache.is_valid());
 
         let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&cache.manifest)?)?;
         manifest["objects"].as_array_mut().unwrap().pop();
         fs::write(&cache.manifest, serde_json::to_vec(&manifest)?)?;
-        fs::remove_file(dir.path().join("app.b.o"))?;
+        fs::remove_file(cache.objects.join("b.o"))?;
         assert!(!cache.is_valid());
         Ok(())
     }
