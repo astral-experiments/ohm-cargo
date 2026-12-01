@@ -389,7 +389,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::fs::File;
 use std::hash::{self, Hash, Hasher};
-use std::io::{self};
+use std::io::{self, Read as _};
 use std::ops::Not;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -526,7 +526,10 @@ fn unit_consumes_public_api_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit
 }
 
 /// Whether no other Cargo invocation can change this unit's metadata while it is prepared.
-fn unit_has_exclusive_metadata_access(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+pub(super) fn unit_has_exclusive_metadata_access(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> bool {
     let unstable = build_runner.bcx.gctx.cli_unstable();
     if !unstable.fine_grain_locking {
         return true;
@@ -1390,7 +1393,7 @@ pub struct Fingerprint {
     /// Cached hash of the [`Fingerprint`] struct. Used to improve performance
     /// for hashing.
     #[serde(skip)]
-    memoized_hash: Mutex<Option<u64>>,
+    memoized_hash: Mutex<Option<MemoizedHash>>,
     /// A script's result is used by dependents, while its action hash still
     /// determines whether the script itself must run.
     #[serde(skip)]
@@ -1423,6 +1426,9 @@ pub struct Fingerprint {
     /// Used for early cutoff propagation through the dependency graph.
     #[serde(skip)]
     build_state: Mutex<BuildState>,
+    /// Whether a procedural macro read foreign span data during the previous compile.
+    #[serde(skip)]
+    observes_foreign_span: bool,
     /// Whether the unit is dirty only because one of its dependencies changed.
     #[serde(skip)]
     early_cutoff_candidate: AtomicBool,
@@ -1436,6 +1442,22 @@ pub struct Fingerprint {
     /// fingerprints output files are regenerated and look newer than this one.
     #[serde(skip)]
     outputs: Vec<PathBuf>,
+}
+
+struct MemoizedHash {
+    value: u64,
+    /// The short file matched this value under exclusive metadata access.
+    /// The first comparison consumes it, and clearing the hash discards it.
+    matched_on_disk: bool,
+}
+
+impl MemoizedHash {
+    fn new(value: u64) -> Self {
+        Self {
+            value,
+            matched_on_disk: false,
+        }
+    }
 }
 
 /// Indication of the status on the filesystem for a particular unit.
@@ -1586,7 +1608,7 @@ impl<'de> Deserialize<'de> for DepFingerprint {
             name: name.into(),
             public,
             fingerprint: Arc::new(Fingerprint {
-                memoized_hash: Mutex::new(Some(hash)),
+                memoized_hash: Mutex::new(Some(MemoizedHash::new(hash))),
                 ..Fingerprint::new()
             }),
             // This field is never read since it's only used in
@@ -1782,6 +1804,7 @@ impl LocalFingerprint {
         gctx: &GlobalContext,
         worktree_seed: bool,
         checksum_parallelism: ChecksumParallelism<'_>,
+        observes_foreign_span: &mut bool,
     ) -> CargoResult<Option<StaleItem>> {
         let pkg_root = pkg.root();
         match self {
@@ -1799,6 +1822,10 @@ impl LocalFingerprint {
                 let Some(info) = parse_dep_info(pkg_root, build_root, &dep_info)? else {
                     return Ok(Some(StaleItem::MissingFile { path: dep_info }));
                 };
+                if let Some(path) = info.foreign_span_marker {
+                    *observes_foreign_span = true;
+                    return Ok(Some(StaleItem::MissingFile { path }));
+                }
                 for (key, previous) in info.env.iter() {
                     let manifest_value = pkg.manifest().metadata().env_var(key);
                     let current = if let Some(value) = manifest_value.as_deref() {
@@ -1893,6 +1920,7 @@ impl Fingerprint {
             index: UnitIndex::default(),
             fs_status: Mutex::new(FsStatus::Stale),
             build_state: Mutex::new(BuildState::Pending),
+            observes_foreign_span: false,
             early_cutoff_candidate: AtomicBool::new(false),
             previously_changed_metadata_dependency: AtomicBool::new(false),
             outputs: Vec::new(),
@@ -1930,6 +1958,11 @@ impl Fingerprint {
         self.set_build_state(BuildState::SkippedEarlyCutoff);
     }
 
+    /// These compilers can read bytes that are absent from the public dependency metadata.
+    pub(super) fn observes_foreign_span(&self) -> bool {
+        self.observes_foreign_span
+    }
+
     /// Returns whether this unit is dirty only because of its dependencies.
     pub fn is_early_cutoff_candidate(&self) -> bool {
         self.early_cutoff_candidate.load(Ordering::Acquire)
@@ -1942,11 +1975,11 @@ impl Fingerprint {
     }
 
     fn hash_u64(&self) -> u64 {
-        if let Some(s) = *self.memoized_hash.lock().unwrap() {
-            return s;
+        if let Some(cached) = self.memoized_hash.lock().unwrap().as_ref() {
+            return cached.value;
         }
         let ret = util::hash_u64(self);
-        *self.memoized_hash.lock().unwrap() = Some(ret);
+        *self.memoized_hash.lock().unwrap() = Some(MemoizedHash::new(ret));
         ret
     }
 
@@ -2210,6 +2243,7 @@ impl Fingerprint {
                 gctx,
                 worktree_seed,
                 checksum_parallelism,
+                &mut self.observes_foreign_span,
             )? {
                 item.log();
                 *self.fs_status.get_mut().unwrap() = FsStatus::StaleItem(item);
@@ -2536,6 +2570,27 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         },
     )?;
 
+    // A downstream library may have finished using provisional metadata before
+    // this producer failed. Reverting the source can satisfy the old dep-info
+    // checksums, but an uncommitted producer must still dirty its dependents.
+    if fingerprint.fs_status.get_mut().unwrap().up_to_date()
+        && fingerprint
+            .outputs
+            .iter()
+            .any(|output| output.extension().is_some_and(|ext| ext == "rmeta"))
+    {
+        let loc = build_runner.files().fingerprint_file_path(unit, "");
+        let hash = fingerprint.hash_u64();
+        if !short_fingerprint_matches(&loc, hash) {
+            *fingerprint.fs_status.get_mut().unwrap() = FsStatus::Stale;
+        } else if unit_has_exclusive_metadata_access(build_runner, unit) {
+            *fingerprint.memoized_hash.get_mut().unwrap() = Some(MemoizedHash {
+                value: hash,
+                matched_on_disk: true,
+            });
+        }
+    }
+
     if unit.mode.is_run_custom_build()
         && !fingerprint.outputs.is_empty()
         && super::unit_worktree_seed_namespace(build_runner, unit).is_some()
@@ -2733,6 +2788,7 @@ fn calculate_normal(
         config: Hasher::finish(&config),
         compile_kind,
         index: build_runner.bcx.unit_to_index[unit],
+        observes_foreign_span: false,
         rustflags: extra_flags,
         fs_status: Mutex::new(FsStatus::Stale),
         build_state: Mutex::new(BuildState::Pending),
@@ -3121,12 +3177,31 @@ fn compare_old_fingerprint(
     }
 }
 
+/// Speculatively compares a short file without waiting on a FIFO or reading unbounded data.
+fn short_fingerprint_matches(path: &Path, hash: u64) -> bool {
+    let mut contents = [0; 16];
+    let Some(mut file) = open_regular_file_of_size(path, contents.len() as u64) else {
+        return false;
+    };
+    file.read_exact(&mut contents).is_ok()
+        && contents.as_slice() == util::to_hex(hash).as_bytes()
+        && matches!(file.read(&mut [0]), Ok(0))
+}
+
 fn _compare_old_fingerprint(
     old_hash_path: &Path,
     new_fingerprint: &Fingerprint,
 ) -> CargoResult<FingerprintComparison> {
+    let matched_on_disk = new_fingerprint
+        .memoized_hash
+        .lock()
+        .unwrap()
+        .as_mut()
+        .is_some_and(|cached| std::mem::take(&mut cached.matched_on_disk));
+    if matched_on_disk && new_fingerprint.fs_status.lock().unwrap().up_to_date() {
+        return Ok(FingerprintComparison::Fresh);
+    }
     let old_fingerprint_short = paths::read(old_hash_path)?;
-
     let new_hash = new_fingerprint.hash_u64();
 
     if util::to_hex(new_hash) == old_fingerprint_short
@@ -3379,6 +3454,20 @@ fn read_checksum(
     })
 }
 
+/// Rechecks the opened file because a regular input can be replaced after the path lookup.
+fn open_regular_file_of_size(path: &Path, expected: u64) -> Option<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    (opened.is_file() && opened.len() == expected).then_some(file)
+}
+
 /// Opens only regular files speculatively; uncertain reads stay in the serial path.
 #[cfg(unix)]
 fn prefetch_checksum(
@@ -3387,8 +3476,6 @@ fn prefetch_checksum(
     prior: Checksum,
     buffer: &mut Vec<u8>,
 ) -> Option<Result<Checksum, StaleItem>> {
-    use std::os::unix::fs::OpenOptionsExt;
-
     let metadata = match checksum_metadata(path, expected) {
         Ok(metadata) => metadata,
         Err(item) => return Some(Err(item)),
@@ -3396,17 +3483,7 @@ fn prefetch_checksum(
     if !metadata.is_file() {
         return None;
     }
-    // A regular path can be replaced with a FIFO between metadata and open.
-    // Never block on that replacement or acquire a controlling terminal.
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .ok()?;
-    let opened = file.metadata().ok()?;
-    if !opened.is_file() || opened.len() != expected {
-        return None;
-    }
+    let file = open_regular_file_of_size(path, expected)?;
     // A speculative nonblocking read may fail where an ordinary read succeeds.
     // Retry all read errors in the original ordered consumer.
     read_checksum(path, prior, file, buffer).ok().map(Ok)
@@ -3531,6 +3608,36 @@ mod parallel_checksum_tests {
 
     fn checksum(bytes: &[u8]) -> Checksum {
         Checksum::compute(ChecksumAlgo::Blake3, bytes, &mut [0; 64]).unwrap()
+    }
+
+    #[test]
+    fn checksum_open_follows_symlinks_and_rejects_a_fifo_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        let link = directory.path().join("link");
+        fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_regular_file_of_size(&link, 0).is_some());
+        assert!(open_regular_file_of_size(&link, 1).is_none());
+
+        let hash = 123;
+        fs::write(&target, util::to_hex(hash)).unwrap();
+        assert!(short_fingerprint_matches(&link, hash));
+        assert!(!short_fingerprint_matches(&link, hash + 1));
+        fs::write(&target, format!("{}0", util::to_hex(hash))).unwrap();
+        assert!(!short_fingerprint_matches(&link, hash));
+
+        let fifo = directory.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        fs::rename(fifo, target).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rejected = open_regular_file_of_size(&link, 0).is_none()
+                && !short_fingerprint_matches(&link, hash);
+            tx.send(rejected).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
     }
 
     fn fixture() -> (
@@ -3967,6 +4074,51 @@ mod early_cutoff_tests {
             fs::read(public_api_hash_path).unwrap(),
             old_public_api_hash_contents
         );
+    }
+
+    #[test]
+    fn committed_short_hash_only_validates_one_current_comparison() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lib-example");
+        let fresh = || FsStatus::UpToDate {
+            mtimes: HashMap::default(),
+            link_mtime: None,
+        };
+        let mut fingerprint = Fingerprint::new();
+        fingerprint.rustc = 1;
+        *fingerprint.fs_status.get_mut().unwrap() = fresh();
+        write_fingerprint(&path, &fingerprint).unwrap();
+        let hash = fingerprint.hash_u64();
+        let record_match = || {
+            *fingerprint.memoized_hash.lock().unwrap() = Some(MemoizedHash {
+                value: hash,
+                matched_on_disk: true,
+            });
+        };
+        let is_fresh = || {
+            matches!(
+                _compare_old_fingerprint(&path, &fingerprint).unwrap(),
+                FingerprintComparison::Fresh
+            )
+        };
+
+        record_match();
+        assert!(is_fresh());
+        let mut different = Fingerprint::new();
+        different.rustc = 2;
+        write_fingerprint(&path, &different).unwrap();
+        assert!(!is_fresh());
+
+        write_fingerprint(&path, &fingerprint).unwrap();
+        record_match();
+        *fingerprint.fs_status.lock().unwrap() = FsStatus::Stale;
+        assert!(!is_fresh());
+
+        *fingerprint.fs_status.lock().unwrap() = fresh();
+        record_match();
+        fingerprint.clear_memoized();
+        paths::write(&path, b"").unwrap();
+        assert!(!is_fresh());
     }
 
     #[test]

@@ -131,8 +131,7 @@ use cargo_util_terminal::Verbosity;
 use rustfix::diagnostics::Applicability;
 
 const RUSTDOC_CRATE_VERSION_FLAG: &str = "--crate-version";
-const OHM_DEFAULT_RUSTFLAGS: [&str; 3] =
-    ["-Zpublic-api-hash", "-Zcache-proc-macros", "-Zthreads=8"];
+const OHM_DEFAULT_RUSTFLAGS: [&str; 2] = ["-Zpublic-api-hash", "-Zthreads=8"];
 const OHM_EARLY_METADATA_RUSTFLAG: &str = "-Zohm-early-metadata";
 const OHM_INCREMENTAL_CODEGEN_RUSTFLAGS: [&str; 2] =
     ["-Zohm-caller-local-cgus", "-Zohm-stable-cgu-merging"];
@@ -146,6 +145,8 @@ pub(crate) const OHM_WORKTREE_SEED_LOCAL_PROC_MACRO_MARKER: &str =
     ".ohm-worktree-seed-local-proc-macro-v7";
 /// Private Clippy state is retained locally but never imported into another worktree.
 pub(crate) const OHM_WORKTREE_CLIPPY_DIRECTORY: &str = ".ohm-clippy-v1";
+/// Marks SBOM precursors generated from this checkout's dependency graph.
+pub(crate) const OHM_WORKTREE_LOCAL_SBOM: &str = ".ohm-worktree-local-sbom";
 // Version the compiler-visible prefix too: changing only Cargo's fingerprint
 // cannot invalidate an older incremental session containing untracked macro output.
 const OHM_WORKTREE_SEED_RUSTFLAG: &str = "-Zremap-cwd-prefix=/ohm-workspace/v7";
@@ -204,13 +205,65 @@ fn unit_rustflags_without_ohm_defaults<'a>(
     }
 }
 
+/// Detects either spelling of the compiler's path remapping option.
+fn has_remap_path_prefix(args: &[impl AsRef<str>]) -> bool {
+    args.iter()
+        .map(AsRef::as_ref)
+        .any(|arg| arg == "--remap-path-prefix" || arg.starts_with("--remap-path-prefix="))
+}
+
+/// Checks whether the effective codegen options produce a source-based coverage map.
+fn instruments_coverage<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    let mut coverage = false;
+    while let Some(arg) = args.next() {
+        let option = match arg {
+            "-C" | "--codegen" => args.next(),
+            _ => arg
+                .strip_prefix("-C")
+                .or_else(|| arg.strip_prefix("--codegen=")),
+        };
+        if let Some(option) = option {
+            let (name, value) = option.split_once('=').unwrap_or((option, "yes"));
+            if matches!(name, "instrument-coverage" | "instrument_coverage") {
+                coverage = !matches!(value, "0" | "n" | "no" | "off" | "false");
+            }
+        }
+    }
+    coverage
+}
+
 /// Keeps mutable-package source identities stable when a completed build is
 /// copied into a new worktree. Immutable dependencies retain their existing
 /// compiler flags and shared-cache fingerprints.
 fn unit_uses_ohm_worktree_seeds(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    let flags = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+        &unit.rustdocflags
+    } else {
+        &unit.rustflags
+    };
+    let extra_args = build_runner
+        .bcx
+        .extra_args_for(unit)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let compiler_args = unit
+        .profile
+        .rustflags
+        .iter()
+        .map(|arg| arg.as_str())
+        .chain(extra_args.iter().map(String::as_str))
+        .chain(flags.iter().map(String::as_str));
     build_runner.bcx.gctx.cli_unstable().ohm_worktree_seeds()
         && !unit.is_std
         && unit.pkg.package_id().source_id().is_path()
+        // The seed's cwd mapping wins over explicit rules, including rules in response files.
+        && unit.profile.trim_paths.is_none()
+        && !has_remap_path_prefix(&unit.profile.rustflags)
+        && !has_remap_path_prefix(flags)
+        && !has_remap_path_prefix(extra_args)
+        && !compiler_args.clone().any(|arg| arg.starts_with('@'))
+        // llvm-cov opens the source filenames embedded in instrumented artifacts.
+        && !instruments_coverage(compiler_args)
 }
 
 /// A new checkout has new source mtimes, so seeded mutable units must validate
@@ -1395,7 +1448,12 @@ fn rustc(
             });
         }
 
-        if let Some(ref fp) = fingerprint {
+        let observes_foreign_span = fingerprint
+            .as_ref()
+            .is_some_and(|fp| fp.observes_foreign_span());
+        if let Some(ref fp) = fingerprint
+            && !observes_foreign_span
+        {
             tracing::info!(
                 "early cutoff check for {}: fs_status={:?}, outputs={:?}",
                 unit_name,
@@ -1488,6 +1546,7 @@ fn rustc(
         let use_cached_relink = early_test.is_none()
             && deferred_dev_names.is_empty()
             && can_relink_dependencies
+            && !observes_foreign_span
             && relink_cache
                 .as_ref()
                 .is_some_and(RelinkCachePaths::is_valid);
@@ -1561,6 +1620,7 @@ fn rustc(
             (fingerprint.as_ref(), worktree_seed_namespace.as_deref())
             && early_test.is_none()
             && deferred_dev_names.is_empty()
+            && !observes_foreign_span
             && fingerprint::can_reuse_after_scripts(
                 fingerprint,
                 &pkg_root,
@@ -1695,6 +1755,9 @@ fn rustc(
                 tracing::debug!("writing sbom to {}", file.display());
                 let outfile = BufWriter::new(paths::create(&file)?);
                 serde_json::to_writer(outfile, &sbom)?;
+            }
+            if worktree_seed_namespace.is_some() {
+                paths::write_atomic_no_follow(&fingerprint_dir.join(OHM_WORKTREE_LOCAL_SBOM), b"")?;
             }
         }
 
@@ -2155,9 +2218,52 @@ fn workspace_output_link(source: &Path, views: &Path, name: &str) -> CargoResult
     Ok(link)
 }
 
+/// Refresh any SBOMs imported from another worktree before publishing the outputs.
+fn link_targets(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    fresh: bool,
+) -> CargoResult<Work> {
+    let publish = link_and_report_outputs(build_runner, unit, fresh)?;
+    if !build_runner.bcx.build_config.sbom
+        || unit_worktree_seed_namespace(build_runner, unit).is_none()
+    {
+        return Ok(publish);
+    }
+    // Native outputs can be shared, but path package IDs are checkout-specific.
+    // A worktree seed copies the precursors without their local marker.
+    let marker = build_runner
+        .files()
+        .fingerprint_dir(unit)
+        .join(OHM_WORKTREE_LOCAL_SBOM);
+    if marker.try_exists()? {
+        return Ok(publish);
+    }
+    let files = build_runner.sbom_output_files(unit)?;
+    if !files.iter().any(|file| file.is_file()) {
+        return Ok(publish);
+    }
+    let sbom = build_sbom(build_runner, unit)?;
+    let refresh = Work::new(move |_| {
+        // A dirty job may already have generated the precursors while running rustc.
+        if !marker.try_exists()? {
+            let bytes = serde_json::to_vec(&sbom)?;
+            for file in files {
+                // Changing package IDs must not make the dependency look newer.
+                let mtime = filetime::FileTime::from_last_modification_time(&file.metadata()?);
+                paths::write_atomic_no_follow(&file, &bytes)?;
+                filetime::set_file_mtime(&file, mtime)?;
+            }
+            paths::write_atomic_no_follow(&marker, b"")?;
+        }
+        Ok(())
+    });
+    Ok(refresh.then(publish))
+}
+
 /// Link the compiled target (often of form `foo-{metadata_hash}`) to the
 /// final target. This must happen during both "Fresh" and "Compile".
-fn link_targets(
+fn link_and_report_outputs(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
     fresh: bool,
