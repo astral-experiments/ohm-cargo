@@ -28,6 +28,7 @@ const CONTEXT_MAX_IDLE: Duration = Duration::from_secs(60 * 60);
 const LAST_USED: &str = "last-used"; // Legacy file-based bookkeeping.
 
 mod tracker;
+pub(crate) mod worktrees;
 use tracker::Tracker;
 
 /// Refreshes context and dependency activity at build start and completion.
@@ -363,14 +364,16 @@ pub(crate) fn record_context(
     Ok(tracker)
 }
 
-#[derive(Default, Debug)]
-pub(crate) struct Summary {
+#[derive(Default)]
+pub(crate) struct Summary<'a> {
     pub retired: usize,
     pub retained: usize,
     /// A partial retirement or newly deferred candidate advanced this pass.
     pub advanced: bool,
     pub deleted_entries: usize,
     pub counts: FileCounts,
+    /// Reports cumulative payload counts during unlocked discovery and traversal.
+    pub progress: Option<&'a mut dyn FnMut(&FileCounts)>,
     pub errors: BTreeSet<String>,
     pub pending: bool,
     pub busy: bool,
@@ -386,7 +389,13 @@ pub(crate) struct CollectionState {
     dependencies: Option<VecDeque<Namespace>>,
 }
 
-impl Summary {
+impl Summary<'_> {
+    fn tick(&mut self) {
+        if let Some(update) = &mut self.progress {
+            update(&self.counts);
+        }
+    }
+
     fn payload_entries(&mut self, path: &Path) -> CargoResult<Option<fs::ReadDir>> {
         match fs::read_dir(path) {
             Ok(entries) => Ok(Some(entries)),
@@ -443,7 +452,7 @@ impl CollectionLocks {
         profiles: &[PathBuf],
         namespace: &Namespace,
         dry_run: bool,
-        summary: &mut Summary,
+        summary: &mut Summary<'_>,
     ) -> CargoResult<bool> {
         let context = namespace.scoped_context().map(str::to_owned);
         if let Some(guards) = self.domains.get(&context) {
@@ -507,16 +516,21 @@ pub(crate) struct FileCounts {
 
 impl FileCounts {
     fn record(&mut self, metadata: &Metadata) {
-        if metadata.is_dir() {
+        self.record_entry(metadata.is_dir(), metadata.len());
+    }
+
+    fn record_entry(&mut self, directory: bool, len: u64) {
+        if directory {
             self.directories += 1;
         } else {
             self.files += 1;
             // Match cargo clean: logical lengths, including symlinks, rather than disk blocks.
-            self.bytes = self.bytes.saturating_add(metadata.len());
+            self.bytes = self.bytes.saturating_add(len);
         }
     }
 
-    pub(crate) fn include(&mut self, other: &Self) {
+    #[cfg(test)]
+    fn include(&mut self, other: &Self) {
         self.files += other.files;
         self.directories += other.directories;
         self.bytes = self.bytes.saturating_add(other.bytes);
@@ -529,7 +543,7 @@ pub(crate) fn collect(
     dry_run: bool,
     current_ohm: Option<&str>,
     state: &mut CollectionState,
-    summary: &mut Summary,
+    summary: &mut Summary<'_>,
 ) -> CargoResult<()> {
     collect_with_lock_budget(
         root,
@@ -550,7 +564,7 @@ fn collect_with_lock_budget(
     lock_budget: Duration,
     current_ohm: Option<&str>,
     state: &mut CollectionState,
-    summary: &mut Summary,
+    summary: &mut Summary<'_>,
 ) -> CargoResult<()> {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return Ok(());
@@ -602,6 +616,7 @@ fn collect_with_lock_budget(
     }
     // Namespace discovery never holds consumer or build locks.
     for namespace in namespaces(root, &profiles, tracker.as_ref(), summary)? {
+        summary.tick();
         if namespace
             .detail(root, &profiles, now, current_ohm, tracker.as_ref())
             .is_none()
@@ -610,7 +625,7 @@ fn collect_with_lock_budget(
             if let Namespace::Context(context) = &namespace {
                 if state.dependencies.is_none() {
                     discovered_dependencies.extend(
-                        idle_dependencies(root, &profiles, context, now, tracker.as_ref())
+                        idle_dependencies(root, &profiles, context, now, tracker.as_ref(), summary)
                             .unwrap_or_default(),
                     );
                 }
@@ -646,6 +661,7 @@ fn collect_with_lock_budget(
             (dependency, paths)
         });
         for (namespace, paths) in ready.into_iter().chain(dependencies) {
+            summary.tick();
             if !locks.acquire(root, &profiles, &namespace, true, summary)? {
                 continue;
             }
@@ -683,10 +699,10 @@ fn collect_with_lock_budget(
             }
             counted.insert(source.clone());
             let device = filesystem_device(&fs::symlink_metadata(&source)?);
-            remove_bounded(&source, device, &mut remaining, summary, true)?;
+            remove_bounded(&source, device, &mut remaining, summary, true, None)?;
         }
         for trash in trash_roots {
-            drain_trash(&trash, &mut remaining, summary, true)?;
+            drain_trash(&trash, &mut remaining, summary, true, None)?;
         }
         return Ok(());
     }
@@ -839,7 +855,7 @@ fn collect_with_lock_budget(
     // starts or another context remains in use.
     let mut remaining = DELETE_BUDGET;
     for trash in trash_roots {
-        drain_trash(&trash, &mut remaining, summary, false)?;
+        drain_trash(&trash, &mut remaining, summary, false, None)?;
     }
     let mut metadata_summary = Summary::default();
     drain_trash(
@@ -847,6 +863,7 @@ fn collect_with_lock_budget(
         &mut remaining,
         &mut metadata_summary,
         false,
+        None,
     )?;
     summary.deleted_entries += metadata_summary.deleted_entries;
     summary.pending |= metadata_summary.pending;
@@ -871,7 +888,7 @@ fn thinlto_entries(
     now: SystemTime,
     limit: usize,
     state: &CollectionState,
-    summary: &mut Summary,
+    summary: &mut Summary<'_>,
 ) -> CargoResult<Vec<Namespace>> {
     let parent = Path::new(THINLTO).join(context);
     let mut entries = Vec::new();
@@ -884,6 +901,7 @@ fn thinlto_entries(
             continue;
         };
         for entry in children {
+            summary.tick();
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -935,6 +953,7 @@ fn idle_dependencies(
     context: &str,
     now: SystemTime,
     tracker: Option<&Tracker>,
+    summary: &mut Summary<'_>,
 ) -> Option<Vec<Namespace>> {
     let tracker = tracker?;
     let state = tracker.supported_context(context)?;
@@ -959,6 +978,7 @@ fn idle_dependencies(
         .collect::<HashSet<_>>();
     let mut idle = Vec::new();
     for entry in tracker.idle_dependencies(context, cutoff).ok()? {
+        summary.tick();
         if !entry
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
@@ -1204,7 +1224,7 @@ impl Namespace {
         &self,
         directory: &Path,
         tracker: Option<&Tracker>,
-        summary: &mut Summary,
+        summary: &mut Summary<'_>,
     ) -> CargoResult<bool> {
         let paths = match self {
             Self::Dependency { .. } | Self::ThinLto { .. } | Self::LegacyThinLto(_) => Vec::new(),
@@ -1248,7 +1268,7 @@ fn namespaces(
     root: &Path,
     profiles: &[PathBuf],
     tracker: Option<&Tracker>,
-    summary: &mut Summary,
+    summary: &mut Summary<'_>,
 ) -> CargoResult<Vec<Namespace>> {
     let mut namespaces = HashSet::default();
     if let Some(tracker) = tracker {
@@ -1261,6 +1281,7 @@ fn namespaces(
     let records = root.join(DIRECTORY).join("contexts");
     if plain_ancestors(root, &records)? && plain_directory(&records) {
         for entry in fs::read_dir(records)? {
+            summary.tick();
             let entry = entry?;
             let path = entry.path();
             if entry.file_type()?.is_file()
@@ -1329,13 +1350,18 @@ fn namespaces(
     Ok(namespaces)
 }
 
-fn directory_names(root: &Path, parent: &Path, summary: &mut Summary) -> CargoResult<Vec<String>> {
+fn directory_names(
+    root: &Path,
+    parent: &Path,
+    summary: &mut Summary<'_>,
+) -> CargoResult<Vec<String>> {
     let mut names = Vec::new();
     if plain_ancestors(root, parent)?
         && plain_directory(parent)
         && let Some(entries) = summary.payload_entries(parent)?
     {
         for entry in entries {
+            summary.tick();
             let entry = entry?;
             if entry.file_type()?.is_dir()
                 && let Some(name) = entry.file_name().to_str()
@@ -1395,7 +1421,28 @@ fn retire(
     source: &Path,
     trash: &Path,
     dry_run: bool,
-    summary: &mut Summary,
+    summary: &mut Summary<'_>,
+) -> CargoResult<bool> {
+    retire_path(
+        root,
+        source,
+        trash,
+        dry_run,
+        summary,
+        matches!(namespace, Namespace::Dependency { .. })
+            .then_some("dependency path is no longer a plain directory"),
+        false,
+    )
+}
+
+fn retire_path(
+    root: &Path,
+    source: &Path,
+    trash: &Path,
+    dry_run: bool,
+    summary: &mut Summary<'_>,
+    non_directory_reason: Option<&str>,
+    allow_symlink: bool,
 ) -> CargoResult<bool> {
     if safely_absent(root, source) {
         return Ok(false);
@@ -1405,11 +1452,13 @@ fn retire(
         return Ok(false);
     }
     let metadata = fs::symlink_metadata(source)?;
-    if matches!(namespace, Namespace::Dependency { .. }) && !metadata.is_dir() {
-        summary.skip_path(source, "dependency path is no longer a plain directory");
+    if let Some(reason) = non_directory_reason
+        && !metadata.is_dir()
+    {
+        summary.skip_path(source, reason);
         return Ok(false);
     }
-    if !metadata.is_dir() && !metadata.is_file() {
+    if !(metadata.is_dir() || metadata.is_file() || allow_symlink && metadata.is_symlink()) {
         summary.skip_path(source, "not a regular file or directory");
         return Ok(false);
     }
@@ -1449,8 +1498,9 @@ fn retire(
 fn drain_trash(
     trash: &Path,
     remaining: &mut usize,
-    summary: &mut Summary,
+    summary: &mut Summary<'_>,
     dry_run: bool,
+    bookkeeping: Option<&str>,
 ) -> CargoResult<()> {
     if !plain_directory(trash) {
         return Ok(());
@@ -1460,12 +1510,13 @@ fn drain_trash(
     };
     let device = filesystem_device(&fs::symlink_metadata(trash)?);
     for entry in entries {
+        summary.tick();
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
         let path = entry.path();
-        drain_entry(&path, device, remaining, summary, dry_run)
+        drain_entry(&path, device, remaining, summary, dry_run, bookkeeping)
             .or_else(|error| summary.path_error(&path, error))?;
         if !dry_run && *remaining < 2 {
             summary.pending = true;
@@ -1480,8 +1531,9 @@ fn drain_entry(
     path: &Path,
     device: u64,
     remaining: &mut usize,
-    summary: &mut Summary,
+    summary: &mut Summary<'_>,
     dry_run: bool,
+    bookkeeping: Option<&str>,
 ) -> CargoResult<()> {
     let owner = path.join("owner");
     match fs::symlink_metadata(&owner) {
@@ -1499,7 +1551,15 @@ fn drain_entry(
         return Ok(());
     }
     let payload = path.join("payload");
-    remove_bounded(&payload, device, remaining, summary, dry_run)?;
+    let bookkeeping = bookkeeping.map(|name| payload.join(name));
+    remove_bounded(
+        &payload,
+        device,
+        remaining,
+        summary,
+        dry_run,
+        bookkeeping.as_deref(),
+    )?;
     if !dry_run && absent(&payload) && *remaining >= 2 {
         fs::remove_file(owner)?;
         fs::remove_dir(path)?;
@@ -1514,10 +1574,11 @@ fn remove_bounded(
     path: &Path,
     device: u64,
     remaining: &mut usize,
-    summary: &mut Summary,
+    summary: &mut Summary<'_>,
     dry_run: bool,
+    bookkeeping: Option<&Path>,
 ) -> CargoResult<bool> {
-    remove_entry(path, device, remaining, summary, dry_run)
+    remove_entry(path, device, remaining, summary, dry_run, bookkeeping)
         .or_else(|error| summary.path_error(path, error))
 }
 
@@ -1525,8 +1586,9 @@ fn remove_entry(
     path: &Path,
     device: u64,
     remaining: &mut usize,
-    summary: &mut Summary,
+    summary: &mut Summary<'_>,
     dry_run: bool,
+    bookkeeping: Option<&Path>,
 ) -> CargoResult<bool> {
     if absent(path) {
         return Ok(true);
@@ -1547,7 +1609,14 @@ fn remove_entry(
             if *remaining == 0 {
                 return Ok(false);
             }
-            complete &= remove_bounded(&child?.path(), device, remaining, summary, dry_run)?;
+            complete &= remove_bounded(
+                &child?.path(),
+                device,
+                remaining,
+                summary,
+                dry_run,
+                bookkeeping,
+            )?;
         }
         if *remaining == 0 || !complete {
             return Ok(false);
@@ -1564,11 +1633,18 @@ fn remove_entry(
     }
     *remaining -= 1;
     summary.deleted_entries += 1;
-    summary.counts.record(&metadata);
+    if bookkeeping != Some(path) {
+        summary.counts.record(&metadata);
+        summary.tick();
+    }
     Ok(true)
 }
 
 fn profiles(root: &Path) -> CargoResult<Vec<PathBuf>> {
+    profiles_matching(root, |path| regular(&path.join(".cargo-build-lock")))
+}
+
+fn profiles_matching(root: &Path, is_profile: impl Fn(&Path) -> bool) -> CargoResult<Vec<PathBuf>> {
     let mut result = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -1580,13 +1656,13 @@ fn profiles(root: &Path) -> CargoResult<Vec<PathBuf>> {
         if regular(&path.join(Layout::SHARED_REGISTRY_CACHE_MARKER)) {
             continue;
         }
-        if regular(&path.join(".cargo-build-lock")) {
+        if is_profile(&path) {
             result.push(path);
             continue;
         }
         for child in fs::read_dir(path)? {
             let child = child?;
-            if child.file_type()?.is_dir() && regular(&child.path().join(".cargo-build-lock")) {
+            if child.file_type()?.is_dir() && is_profile(&child.path()) {
                 result.push(child.path());
             }
         }
@@ -1608,6 +1684,10 @@ impl Drop for CollectorLock {
 }
 
 pub(crate) fn try_lock(path: &Path, create: bool) -> CargoResult<Option<CollectorLock>> {
+    try_lock_file(path, create, true)
+}
+
+fn try_lock_file(path: &Path, create: bool, exclusive: bool) -> CargoResult<Option<CollectorLock>> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(create);
     #[cfg(unix)]
@@ -1620,16 +1700,9 @@ pub(crate) fn try_lock(path: &Path, create: bool) -> CargoResult<Option<Collecto
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    ensure!(
-        file.metadata()?.is_file(),
-        "cache lock is not a regular file"
-    );
-    match try_lock_exclusive(&file) {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(None),
-        Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
-    let lock = CollectorLock(file);
+    let Some(lock) = try_lock_opened(file, exclusive)? else {
+        return Ok(None);
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -1641,6 +1714,25 @@ pub(crate) fn try_lock(path: &Path, create: bool) -> CargoResult<Option<Collecto
         );
     }
     Ok(Some(lock))
+}
+
+/// Locks an opened regular file and releases the collector's lock at scope exit.
+fn try_lock_opened(file: File, exclusive: bool) -> CargoResult<Option<CollectorLock>> {
+    ensure!(
+        file.metadata()?.is_file(),
+        "cache lock is not a regular file"
+    );
+    let acquired = if exclusive {
+        try_lock_exclusive(&file)
+    } else {
+        crate::util::flock::try_lock_shared(&file)
+    };
+    match acquired {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
+    Ok(Some(CollectorLock(file)))
 }
 
 fn plain_ancestors(root: &Path, path: &Path) -> CargoResult<bool> {
@@ -1712,7 +1804,11 @@ mod tests {
 
     /// Eligibility assertions should not depend on runner scheduling. Count limits
     /// remain active; the deadline test supplies its own explicit time budget.
-    fn collect(root: &Path, dry_run: bool, current_ohm: Option<&str>) -> CargoResult<Summary> {
+    fn collect(
+        root: &Path,
+        dry_run: bool,
+        current_ohm: Option<&str>,
+    ) -> CargoResult<Summary<'static>> {
         collect_at(root, dry_run, SystemTime::now(), current_ohm)
     }
 
@@ -1721,7 +1817,7 @@ mod tests {
         dry_run: bool,
         now: SystemTime,
         current_ohm: Option<&str>,
-    ) -> CargoResult<Summary> {
+    ) -> CargoResult<Summary<'static>> {
         collect_with_lock_budget(
             root,
             dry_run,
@@ -1739,7 +1835,7 @@ mod tests {
         lock_budget: Duration,
         current_ohm: Option<&str>,
         state: &mut CollectionState,
-    ) -> CargoResult<Summary> {
+    ) -> CargoResult<Summary<'static>> {
         let mut summary = Summary::default();
         super::collect_with_lock_budget(
             root,
@@ -2349,8 +2445,15 @@ mod tests {
         dependency_use(&cache, &[entry], now - CONTEXT_MAX_IDLE)?;
         let profiles = profiles(&cache.root)?;
         let tracker = cache.tracker()?;
-        let candidates =
-            idle_dependencies(&cache.root, &profiles, "abcdef", now, Some(&tracker)).unwrap();
+        let candidates = idle_dependencies(
+            &cache.root,
+            &profiles,
+            "abcdef",
+            now,
+            Some(&tracker),
+            &mut Summary::default(),
+        )
+        .unwrap();
         assert_eq!(candidates.len(), 1);
         let lease = crate::workspace::build_cache_gc_lease::ConsumerLease::acquire(&cache.root)?;
         let mut usage = ContextUse::new(cache.tracker()?, "abcdef", Some(vec![entry.into()]))?;
@@ -2914,7 +3017,14 @@ mod tests {
         let wrong_device = filesystem_device(&fs::symlink_metadata(&payload)?) ^ 1;
         let mut remaining = DELETE_BUDGET;
         let mut summary = Summary::default();
-        remove_bounded(&payload, wrong_device, &mut remaining, &mut summary, false)?;
+        remove_bounded(
+            &payload,
+            wrong_device,
+            &mut remaining,
+            &mut summary,
+            false,
+            None,
+        )?;
         assert!(payload.join("artifact").exists());
         assert_eq!(remaining, DELETE_BUDGET);
         assert_eq!(summary.deleted_entries, 0);
@@ -2925,7 +3035,14 @@ mod tests {
                 payload.display()
             )]
         );
-        remove_bounded(&payload, wrong_device, &mut remaining, &mut summary, true)?;
+        remove_bounded(
+            &payload,
+            wrong_device,
+            &mut remaining,
+            &mut summary,
+            true,
+            None,
+        )?;
         assert_eq!(summary.counts, FileCounts::default());
         Ok(())
     }
