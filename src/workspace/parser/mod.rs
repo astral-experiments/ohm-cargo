@@ -1,4 +1,4 @@
-use crate::util::data_structures::HashMap;
+use crate::util::data_structures::{HashMap, HashSet};
 use crate::workspace::SourceKind;
 use cargo_util_terminal::report::{AnnotationKind, Group, Level, Snippet};
 use std::borrow::Cow;
@@ -82,17 +82,8 @@ pub fn read_manifest(
             SourceKind::Path | SourceKind::LocalRegistry | SourceKind::Directory => true,
             SourceKind::Git(_) | SourceKind::Registry | SourceKind::SparseRegistry => false,
         };
-    let (original_toml, document) = if keep_document {
-        let document = parse_document(&contents)
-            .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx))?;
-        let original_toml = deserialize_toml(toml::de::Deserializer::from(document.clone()))
-            .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx))?;
-        (original_toml, Some(make_document_owned(document)))
-    } else {
-        let original_toml = deserialize_without_document(&contents, source_id, gctx)
-            .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx))?;
-        (original_toml, None)
-    };
+    let original_toml = deserialize_without_document(&contents, source_id, gctx)
+        .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx))?;
 
     let mut manifest = (|| {
         let empty = Vec::new();
@@ -105,7 +96,7 @@ pub fn read_manifest(
             gctx.ws_roots()
                 .insert(package_root.to_owned(), ws_root_config.clone());
         }
-        let normalized_toml = normalize_toml(
+        let (normalized_toml, inherited_lints) = normalize_toml(
             &original_toml,
             &features,
             &workspace_config,
@@ -117,9 +108,11 @@ pub fn read_manifest(
         )?;
 
         if normalized_toml.package().is_some() {
-            to_real_manifest(
+            to_real_manifest_inner(
                 Some(contents),
-                document,
+                None,
+                keep_document,
+                inherited_lints.as_deref(),
                 original_toml,
                 normalized_toml,
                 features,
@@ -136,7 +129,7 @@ pub fn read_manifest(
             assert!(!is_embedded);
             to_virtual_manifest(
                 Some(contents),
-                document,
+                None,
                 original_toml,
                 normalized_toml,
                 features,
@@ -159,6 +152,10 @@ pub fn read_manifest(
         )
     })?;
 
+    if keep_document {
+        manifest.retain_document_source();
+    }
+
     for warning in warnings {
         manifest.warnings_mut().add_warning(warning);
     }
@@ -171,7 +168,7 @@ pub fn read_manifest(
 
 /// Transform the parsed TOML document so that all its values are owned, so that it has a 'static
 /// lifetime, to make it easier to work with it.
-fn make_document_owned(
+pub(super) fn make_document_owned(
     mut document: toml::Spanned<toml::de::DeTable<'_>>,
 ) -> toml::Spanned<toml::de::DeTable<'static>> {
     document.get_mut().make_owned();
@@ -199,7 +196,9 @@ fn read_toml_string(path: &Path, is_embedded: bool, gctx: &GlobalContext) -> Car
 }
 
 #[tracing::instrument(skip_all)]
-fn parse_document(contents: &str) -> Result<toml::Spanned<toml::de::DeTable<'_>>, toml::de::Error> {
+pub(super) fn parse_document(
+    contents: &str,
+) -> Result<toml::Spanned<toml::de::DeTable<'_>>, toml::de::Error> {
     toml::de::DeTable::parse(&contents)
 }
 
@@ -229,7 +228,7 @@ fn deserialize_without_document(
     let entry = if gctx.cli_unstable().ohm_defaults()
         && matches!(
             source_id.kind(),
-            SourceKind::Registry | SourceKind::SparseRegistry
+            SourceKind::Path | SourceKind::Registry | SourceKind::SparseRegistry
         ) {
         registry_cache::Entry::new(gctx, contents)
     } else {
@@ -259,6 +258,21 @@ fn deserialize_without_document(
 #[cfg(test)]
 mod tests {
     use super::{deserialize_toml, parse_document};
+
+    #[test]
+    fn inherited_lints_repeat_only_their_own_warnings() {
+        let table = super::WorkspaceLints {
+            source: toml::from_str("rust.unused-variables = 'warn'").unwrap(),
+            prepared: Default::default(),
+        };
+        let mut first = vec!["unrelated warning".to_owned()];
+        let mut second = Vec::new();
+        let flags = table.rustflags(&mut first).unwrap();
+        assert_eq!(flags, ["--warn=unused-variables"]);
+        assert_eq!(table.rustflags(&mut second).unwrap(), flags);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second, first[1..]);
+    }
 
     #[test]
     fn direct_deserialize_preserves_diagnostics() {
@@ -369,8 +383,13 @@ fn to_workspace_root_config(
     let package_root = manifest_file.parent().unwrap();
     let inheritable = InheritableFields {
         package: normalized_toml.package.clone(),
-        dependencies: normalized_toml.dependencies.clone(),
-        lints: normalized_toml.lints.clone(),
+        dependencies: normalized_toml.dependencies.clone().map(Arc::new),
+        lints: normalized_toml.lints.clone().map(|source| {
+            Arc::new(WorkspaceLints {
+                source,
+                prepared: Default::default(),
+            })
+        }),
         _ws_root: package_root.to_owned(),
     };
     let ws_root_config = WorkspaceRootConfig::new(
@@ -395,8 +414,9 @@ fn normalize_toml(
     gctx: &GlobalContext,
     warnings: &mut Vec<String>,
     errors: &mut Vec<String>,
-) -> CargoResult<manifest::TomlManifest> {
+) -> CargoResult<(manifest::TomlManifest, Option<Arc<WorkspaceLints>>)> {
     let package_root = manifest_file.parent().unwrap();
+    let mut inherited_lints = None;
 
     let inherit_cell: OnceCell<InheritableFields> = OnceCell::new();
     let inherit = || {
@@ -658,7 +678,13 @@ fn normalize_toml(
         let normalized_lints = original_toml
             .lints
             .clone()
-            .map(|value| lints_inherit_with(value, || inherit()?.lints()))
+            .map(|value| {
+                lints_inherit_with(value, || {
+                    let fields = inherit()?;
+                    inherited_lints = fields.lints.clone();
+                    fields.lints()
+                })
+            })
             .transpose()?;
         normalized_toml.lints = normalized_lints.map(|lints| manifest::InheritableLints {
             workspace: false,
@@ -681,7 +707,7 @@ fn normalize_toml(
         }
     }
 
-    Ok(normalized_toml)
+    Ok((normalized_toml, inherited_lints))
 }
 
 fn normalize_patch<'a>(
@@ -991,17 +1017,23 @@ fn normalize_dependencies<'a>(
         return Ok(None);
     };
 
-    let mut deps = BTreeMap::new();
-    for (name_in_toml, v) in dependencies.iter() {
-        let mut resolved = dependency_inherit_with(
-            v.clone(),
-            name_in_toml,
-            inherit,
-            package_root,
-            edition,
-            warnings,
-        )?;
-        if let manifest::TomlDependency::Detailed(ref mut d) = resolved {
+    // Normalization preserves every key. Clone the tree once and edit its values
+    // without rebuilding the search tree or moving already-detailed dependencies.
+    let mut deps = dependencies.clone();
+    for (name_in_toml, dependency) in &mut deps {
+        if let manifest::InheritableDependency::Inherit(w) = dependency {
+            let resolved = dependency_inherit_with(
+                w, name_in_toml, inherit, package_root, edition, warnings,
+            ).with_context(|| {
+                format!(
+                    "error inheriting `{name_in_toml}` from workspace root manifest's `workspace.dependencies.{name_in_toml}`",
+                )
+            })?;
+            *dependency = manifest::InheritableDependency::Value(resolved);
+        }
+        if let manifest::InheritableDependency::Value(manifest::TomlDependency::Detailed(d)) =
+            dependency
+        {
             deprecated_underscore(
                 &d.default_features2,
                 &d.default_features,
@@ -1046,11 +1078,6 @@ fn normalize_dependencies<'a>(
             normalize_path_dependency(gctx, d, workspace_root, features)
                 .with_context(|| format!("resolving path dependency {name_in_toml}"))?;
         }
-
-        deps.insert(
-            name_in_toml.clone(),
-            manifest::InheritableDependency::Value(resolved.clone()),
-        );
     }
     Ok(Some(deps))
 }
@@ -1141,12 +1168,43 @@ macro_rules! package_field_getter {
     )
 }
 
+/// Share the result only for members inheriting this exact lint table.
+/// Compute flags lazily: unused workspace lints need not be valid rustc flags.
+#[derive(Debug)]
+struct WorkspaceLints {
+    source: manifest::TomlLints,
+    prepared: std::sync::OnceLock<PreparedLints>,
+}
+
+#[derive(Debug)]
+struct PreparedLints {
+    warnings: Vec<String>,
+    rustflags: Vec<String>,
+}
+
+impl WorkspaceLints {
+    fn rustflags(&self, warnings: &mut Vec<String>) -> CargoResult<Vec<String>> {
+        if let Some(prepared) = self.prepared.get() {
+            warnings.extend_from_slice(&prepared.warnings);
+            return Ok(prepared.rustflags.clone());
+        }
+        let start = warnings.len();
+        verify_lints(Some(&self.source), warnings)?;
+        let rustflags = lints_to_rustflags(&self.source)?;
+        self.prepared.get_or_init(|| PreparedLints {
+            warnings: warnings[start..].to_owned(),
+            rustflags: rustflags.clone(),
+        });
+        Ok(rustflags)
+    }
+}
+
 /// A group of fields that are inheritable by members of the workspace
 #[derive(Clone, Debug, Default)]
 pub struct InheritableFields {
     package: Option<manifest::InheritablePackage>,
-    dependencies: Option<BTreeMap<manifest::PackageName, manifest::TomlDependency>>,
-    lints: Option<manifest::TomlLints>,
+    dependencies: Option<Arc<BTreeMap<manifest::PackageName, manifest::TomlDependency>>>,
+    lints: Option<Arc<WorkspaceLints>>,
 
     // Bookkeeping to help when resolving values from above
     _ws_root: PathBuf,
@@ -1203,10 +1261,10 @@ impl InheritableFields {
 
     /// Gets the field `workspace.lints`.
     pub fn lints(&self) -> CargoResult<manifest::TomlLints> {
-        let Some(val) = &self.lints else {
+        let Some(val) = self.lints.as_deref() else {
             bail!("`workspace.lints` was not defined");
         };
-        Ok(val.clone())
+        Ok(val.source.clone())
     }
 
     /// Gets the field `workspace.package.license-file`.
@@ -1268,27 +1326,7 @@ fn lints_inherit_with(
 }
 
 fn dependency_inherit_with<'a>(
-    dependency: manifest::InheritableDependency,
-    name: &str,
-    inherit: &dyn Fn() -> CargoResult<&'a InheritableFields>,
-    package_root: &Path,
-    edition: Edition,
-    warnings: &mut Vec<String>,
-) -> CargoResult<manifest::TomlDependency> {
-    match dependency {
-        manifest::InheritableDependency::Value(value) => Ok(value),
-        manifest::InheritableDependency::Inherit(w) => {
-            inner_dependency_inherit_with(w, name, inherit, package_root, edition, warnings).with_context(|| {
-                format!(
-                    "error inheriting `{name}` from workspace root manifest's `workspace.dependencies.{name}`",
-                )
-            })
-        }
-    }
-}
-
-fn inner_dependency_inherit_with<'a>(
-    pkg_dep: manifest::TomlInheritedDependency,
+    pkg_dep: &mut manifest::TomlInheritedDependency,
     name: &str,
     inherit: &dyn Fn() -> CargoResult<&'a InheritableFields>,
     package_root: &Path,
@@ -1301,7 +1339,7 @@ fn inner_dependency_inherit_with<'a>(
             version: Some(ws_version),
             ..Default::default()
         },
-        manifest::TomlDependency::Detailed(ws_dep) => ws_dep.clone(),
+        manifest::TomlDependency::Detailed(ws_dep) => ws_dep,
     };
     let manifest::TomlInheritedDependency {
         workspace: _,
@@ -1313,7 +1351,7 @@ fn inner_dependency_inherit_with<'a>(
         public,
 
         _unused_keys: _,
-    } = &pkg_dep;
+    } = pkg_dep;
     let default_features = default_features.or(*default_features2);
 
     // RFC 3945: Allow workspace members to override the workspace dependency's
@@ -1342,17 +1380,13 @@ fn inner_dependency_inherit_with<'a>(
             _ => {}
         }
     }
-    merged_dep.features = match (merged_dep.features.clone(), features.clone()) {
-        (Some(dep_feat), Some(inherit_feat)) => Some(
-            dep_feat
-                .into_iter()
-                .chain(inherit_feat)
-                .collect::<Vec<String>>(),
-        ),
-        (Some(dep_fet), None) => Some(dep_fet),
-        (None, Some(inherit_feat)) => Some(inherit_feat),
-        (None, None) => None,
-    };
+    if let Some(features) = features.take() {
+        if let Some(existing) = &mut merged_dep.features {
+            existing.extend(features);
+        } else {
+            merged_dep.features = Some(features);
+        }
+    }
     merged_dep.optional = *optional;
     merged_dep.public = *public;
     Ok(manifest::TomlDependency::Detailed(merged_dep))
@@ -1376,10 +1410,44 @@ fn deprecated_ws_default_features(
     ));
 }
 
-#[tracing::instrument(skip_all)]
 pub fn to_real_manifest(
     contents: Option<String>,
     document: Option<toml::Spanned<toml::de::DeTable<'static>>>,
+    original_toml: manifest::TomlManifest,
+    normalized_toml: manifest::TomlManifest,
+    features: Features,
+    workspace_config: WorkspaceConfig,
+    source_id: SourceId,
+    manifest_file: &Path,
+    is_embedded: bool,
+    gctx: &GlobalContext,
+    warnings: &mut Vec<String>,
+    _errors: &mut Vec<String>,
+) -> CargoResult<Manifest> {
+    to_real_manifest_inner(
+        contents,
+        document,
+        false,
+        None,
+        original_toml,
+        normalized_toml,
+        features,
+        workspace_config,
+        source_id,
+        manifest_file,
+        is_embedded,
+        gctx,
+        warnings,
+        _errors,
+    )
+}
+
+#[tracing::instrument(name = "to_real_manifest", skip_all)]
+fn to_real_manifest_inner(
+    contents: Option<String>,
+    mut document: Option<toml::Spanned<toml::de::DeTable<'static>>>,
+    lazy_document: bool,
+    inherited_lints: Option<&WorkspaceLints>,
     original_toml: manifest::TomlManifest,
     normalized_toml: manifest::TomlManifest,
     features: Features,
@@ -1755,19 +1823,17 @@ pub fn to_real_manifest(
         }
     }
 
-    verify_lints(
-        normalized_toml
-            .normalized_lints()
-            .expect("previously normalized"),
-        warnings,
-    )?;
-    let default = manifest::TomlLints::default();
-    let rustflags = lints_to_rustflags(
-        normalized_toml
-            .normalized_lints()
-            .expect("previously normalized")
-            .unwrap_or(&default),
-    )?;
+    let rustflags = if let Some(lints) = inherited_lints {
+        lints.rustflags(warnings)?
+    } else if let Some(lints) = normalized_toml
+        .normalized_lints()
+        .expect("previously normalized")
+    {
+        verify_lints(Some(lints), warnings)?;
+        lints_to_rustflags(lints)?
+    } else {
+        Vec::new()
+    };
 
     let hints = normalized_toml.hints.clone();
 
@@ -1872,6 +1938,15 @@ pub fn to_real_manifest(
         // need to check whether `dep_name` is stripped as unused dependency
         if let Err(ref err) = summary {
             if let Some(missing_dep) = err.downcast_ref::<MissingDependencyError>() {
+                if lazy_document && document.is_none() {
+                    let contents = contents
+                        .as_deref()
+                        .expect("read_manifest retains its source");
+                    document = Some(make_document_owned(
+                        parse_document(contents)
+                            .expect("the captured manifest source was already parsed successfully"),
+                    ));
+                }
                 missing_dep_diagnostic(
                     missing_dep,
                     &original_toml,
@@ -2654,13 +2729,30 @@ impl ResolveToPath for ConfigRelativePath {
     }
 }
 
-/// Checks a list of build targets, and ensures the target names are unique within a vector.
-/// If not, the name of the offending build target is returned.
+/// Group targets that share a source file for the manifest warning.
 #[tracing::instrument(skip_all)]
 fn unique_build_targets(
     targets: &[Target],
     package_root: &Path,
 ) -> Result<(), HashMap<PathBuf, Vec<Target>>> {
+    if targets.len() <= 1 {
+        return Ok(());
+    }
+
+    // An absolute path replaces the package root when joined. If the final
+    // components are distinct, avoid building and hashing the full paths and
+    // cloning targets. Repeated filenames still need the full comparison.
+    let mut names = HashSet::with_capacity_and_hasher(targets.len(), Default::default());
+    if targets.iter().all(|target| {
+        let TargetSourcePath::Path(path) = target.src_path() else {
+            return true;
+        };
+        path.is_absolute() && path.file_name().is_some_and(|name| names.insert(name))
+    }) {
+        return Ok(());
+    }
+    drop(names);
+
     let mut source_targets = HashMap::<_, Vec<_>>::default();
     for target in targets {
         if let TargetSourcePath::Path(path) = target.src_path() {
@@ -2850,24 +2942,33 @@ supported tools: {}",
             warnings.push(message);
             continue;
         }
-        let mut seen_normalized: HashMap<String, String> = HashMap::default();
+        // Without hyphens, normalization leaves the already unique map keys unchanged.
+        let mut seen_normalized = lints
+            .keys()
+            .any(|name| name.contains('-'))
+            .then(HashMap::default);
         for (name, config) in lints {
-            let normalized = name.replace('-', "_");
-            if name.contains('-') {
-                warnings.push(format!(
-                    "`lints.{tool}.{name}` is deprecated in favor of \
-                     `lints.{tool}.{normalized}` and will not work in a \
-                     future edition"
-                ));
+            if let Some(seen_normalized) = &mut seen_normalized {
+                let normalized = name.replace('-', "_");
+                if name.contains('-') {
+                    warnings.push(format!(
+                        "`lints.{tool}.{name}` is deprecated in favor of \
+                         `lints.{tool}.{normalized}` and will not work in a \
+                         future edition"
+                    ));
+                }
+                if let Some(existing) = seen_normalized.get(&normalized) {
+                    warnings.push(format!(
+                        "duplicate lint `{existing}` in `[lints.{tool}]`, \
+                         conflicts with `{name}` and will not work in a future edition"
+                    ));
+                }
+                seen_normalized.insert(normalized, name.as_str());
             }
-            if let Some(existing) = seen_normalized.get(&normalized) {
-                warnings.push(format!(
-                    "duplicate lint `{existing}` in `[lints.{tool}]`, \
-                     conflicts with `{name}` and will not work in a future edition"
-                ));
-            }
-            seen_normalized.insert(normalized.clone(), name.to_string());
-            if let Some((prefix, suffix)) = name.split_once("::") {
+            // Avoid a substring search for ordinary, unqualified lint names.
+            if name.contains(':')
+                && let Some((prefix, suffix)) = name.split_once("::")
+            {
                 if tool == prefix {
                     anyhow::bail!(
                         "`lints.{tool}.{name}` is not valid lint name; try `lints.{prefix}.{suffix}`"
@@ -2917,9 +3018,9 @@ fn lints_to_rustflags(lints: &manifest::TomlLints) -> CargoResult<Vec<String>> {
                 };
 
                 let option = if tool == "rust" {
-                    format!("{flag}={name}")
+                    [flag, "=", name].concat()
                 } else {
-                    format!("{flag}={tool}::{name}")
+                    [flag, "=", tool, "::", name].concat()
                 };
                 (
                     config.priority(),

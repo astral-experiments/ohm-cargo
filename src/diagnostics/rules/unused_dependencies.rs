@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use crate::util::data_structures::{HashSet, IndexMap};
-use cargo_util_schemas::manifest;
 use cargo_util_schemas::manifest::TomlPackageBuild;
 use cargo_util_terminal::report::AnnotationKind;
 use cargo_util_terminal::report::Group;
@@ -107,8 +106,6 @@ pub(crate) fn lint_package(
         source,
     } = level;
 
-    let manifest_path = workspace_rel_path(ws, manifest_path);
-
     let manifest = pkg.manifest();
     let Some(package) = &manifest.normalized_toml().package else {
         return Ok(());
@@ -117,16 +114,19 @@ pub(crate) fn lint_package(
         return Ok(());
     }
 
+    let Some(dependencies) = manifest
+        .normalized_toml()
+        .build_dependencies()
+        .filter(|deps| !deps.is_empty())
+    else {
+        return Ok(());
+    };
+
+    let manifest_path = workspace_rel_path(ws, manifest_path);
     let document = manifest.document();
     let contents = manifest.contents();
 
-    for (i, dep_name) in manifest
-        .normalized_toml()
-        .build_dependencies()
-        .iter()
-        .flat_map(|m| m.keys())
-        .enumerate()
-    {
+    for (i, dep_name) in dependencies.keys().enumerate() {
         let level = lint_level.to_diagnostic_level();
         let emitted_source = LINT.emitted_source(lint_level, source);
 
@@ -171,19 +171,15 @@ pub fn lint_build_results(
         let Some(pkg) = get_package(&build_runner.unused_dep_state, pkg_id) else {
             continue;
         };
-        let toml_lints = pkg
-            .manifest()
-            .normalized_toml()
-            .lints
-            .clone()
-            .map(|lints| lints.lints)
-            .unwrap_or(manifest::TomlLints::default());
-        let cargo_lints = toml_lints
-            .get("cargo")
-            .cloned()
-            .unwrap_or(manifest::TomlToolLints::default());
+        let cargo_lints = crate::diagnostics::cargo_lints(
+            pkg.manifest()
+                .normalized_toml()
+                .lints
+                .as_ref()
+                .map(|l| &l.lints),
+        );
         let level = LINT.level(
-            &cargo_lints,
+            cargo_lints,
             pkg.rust_version(),
             pkg.manifest().unstable_features(),
             build_runner.bcx.gctx,
