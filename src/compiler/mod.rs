@@ -65,7 +65,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs::{self, File};
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -654,6 +654,92 @@ struct CheckedRelinkManifest {
     manifest: RelinkCacheManifest,
 }
 
+fn read_relink_manifest_slice(bytes: &[u8]) -> Option<CheckedRelinkManifest> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        path: PathBuf,
+        blake3: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Object {
+        path: PathBuf,
+        len: u64,
+        modified_nanos: u64,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        input_checksum: u64,
+        proof_checksum: u64,
+        version: u32,
+        rlink: File,
+        executable: Object,
+        objects: Vec<File>,
+        #[serde(default)]
+        unused_extern_names: Option<Vec<String>>,
+    }
+
+    fn file(value: File) -> RelinkCacheFile {
+        RelinkCacheFile {
+            path: value.path,
+            blake3: value.blake3,
+        }
+    }
+
+    // The writer emits a compact object. Read its fields directly rather than
+    // buffering the manifest in serde's intermediate flatten representation.
+    if bytes.first() == Some(&b'{') {
+        if let Ok(fields) = serde_json::from_slice::<Fields>(bytes) {
+            return Some(CheckedRelinkManifest {
+                input_checksum: fields.input_checksum,
+                proof_checksum: fields.proof_checksum,
+                manifest: RelinkCacheManifest {
+                    version: fields.version,
+                    rlink: file(fields.rlink),
+                    executable: RelinkCacheObject {
+                        path: fields.executable.path,
+                        len: fields.executable.len,
+                        modified_nanos: fields.executable.modified_nanos,
+                    },
+                    objects: fields.objects.into_iter().map(file).collect(),
+                    unused_extern_names: fields.unused_extern_names,
+                },
+            });
+        }
+    }
+
+    // Flatten also validates unknown values, including nested out-of-range
+    // numbers. Preserve that behavior and the original map-only root format.
+    serde_json::from_slice(bytes).ok()
+}
+
+const RELINK_MANIFEST_SLICE_LIMIT: u64 = 1024 * 1024;
+
+fn read_relink_manifest_json(
+    mut reader: impl Read + Seek,
+    len: Option<u64>,
+) -> Option<CheckedRelinkManifest> {
+    if let Some(len) = len.filter(|len| *len <= RELINK_MANIFEST_SLICE_LIMIT) {
+        // The length is only a hint: read an extra byte so a growing file cannot
+        // turn a valid JSON prefix into an accepted manifest. Bound the buffer
+        // independently of the file's current size.
+        let mut bytes = Vec::with_capacity(len as usize + 1);
+        reader.by_ref().take(len + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 == len {
+            return read_relink_manifest_slice(&bytes);
+        }
+        reader.rewind().ok()?;
+    }
+
+    // Keep streaming large files, or files whose length changed, from the same
+    // opened descriptor rather than reopening a potentially different path.
+    serde_json::from_reader(BufReader::new(reader)).ok()
+}
+
 struct RelinkCachePaths {
     rlink: PathBuf,
     executable: PathBuf,
@@ -776,13 +862,14 @@ impl RelinkCachePaths {
             proof_checksum: crate::util::hash_u64((input_checksum, &manifest.unused_extern_names)),
             manifest,
         };
-        paths::write_atomic(&self.manifest, serde_json::to_vec(&checked)?)?;
+        paths::write_atomic_no_follow(&self.manifest, serde_json::to_vec(&checked)?)?;
         Ok(())
     }
 
     fn read_manifest(&self) -> Option<RelinkCacheManifest> {
-        let mut checked: CheckedRelinkManifest =
-            serde_json::from_slice(&fs::read(&self.manifest).ok()?).ok()?;
+        let file = paths::open_regular(&self.manifest).ok()?;
+        let len = file.metadata().ok().map(|metadata| metadata.len());
+        let mut checked = read_relink_manifest_json(file, len)?;
         if checked.input_checksum != checked.manifest.input_checksum() {
             return None;
         }
@@ -824,29 +911,25 @@ impl RelinkCachePaths {
     }
 
     fn invalidate(&self) -> CargoResult<()> {
-        match paths::remove_file(&self.manifest) {
-            Ok(()) => Ok(()),
-            Err(error)
-                if error
+        for path in [&self.manifest, &self.rlink] {
+            if let Err(error) = paths::remove_file(path)
+                && !error
                     .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             {
-                Ok(())
+                return Err(error).with_context(|| {
+                    format!("failed to invalidate relink cache `{}`", path.display())
+                });
             }
-            Err(error) => Err(error).with_context(|| {
-                format!(
-                    "failed to invalidate relink cache `{}`",
-                    self.manifest.display()
-                )
-            }),
         }
+        Ok(())
     }
 }
 
 fn cached_file(path: PathBuf) -> CargoResult<RelinkCacheFile> {
     let mut hasher = blake3::Hasher::new();
     hasher
-        .update_reader(paths::open(&path)?)
+        .update_reader(paths::open_regular(&path)?)
         .with_context(|| format!("failed to hash `{}`", path.display()))?;
     Ok(RelinkCacheFile {
         path,
@@ -855,8 +938,7 @@ fn cached_file(path: PathBuf) -> CargoResult<RelinkCacheFile> {
 }
 
 fn file_matches(expected: &RelinkCacheFile) -> bool {
-    fs::symlink_metadata(&expected.path).is_ok_and(|metadata| metadata.is_file())
-        && cached_file(expected.path.clone()).is_ok_and(|actual| actual.blake3 == expected.blake3)
+    cached_file(expected.path.clone()).is_ok_and(|actual| actual.blake3 == expected.blake3)
 }
 
 fn cached_object(path: PathBuf) -> CargoResult<RelinkCacheObject> {
@@ -973,7 +1055,7 @@ fn unused_integration_workspace_dependencies(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
     unused_extern_names: &HashSet<InternedString>,
-) -> (HashSet<UnitIndex>, HashMap<UnitIndex, Vec<UnitHash>>) {
+) -> HashSet<UnitIndex> {
     let dependencies = build_runner.unit_deps(unit);
     let mut pending = dependencies
         .iter()
@@ -999,14 +1081,7 @@ fn unused_integration_workspace_dependencies(
         }
     }
 
-    let reachable_build_scripts = reachable_units
-        .iter()
-        .filter_map(|dependency| build_runner.build_scripts.get(dependency))
-        .flat_map(|scripts| scripts.to_link.iter().map(|(_, metadata)| *metadata))
-        .collect::<HashSet<_>>();
     let mut unused_dependencies = HashSet::default();
-    let mut exclusive_build_scripts = HashMap::default();
-
     for dependency in dependencies.iter().filter(|dependency| {
         let package_id = dependency.unit.pkg.package_id();
 
@@ -1038,23 +1113,10 @@ fn unused_integration_workspace_dependencies(
                 .count()
                 == 1
     }) {
-        let index = build_runner.bcx.unit_to_index[&dependency.unit];
-        unused_dependencies.insert(index);
-
-        if let Some(scripts) = build_runner.build_scripts.get(&dependency.unit) {
-            let exclusive_scripts = scripts
-                .to_link
-                .iter()
-                .map(|(_, metadata)| *metadata)
-                .filter(|metadata| !reachable_build_scripts.contains(metadata))
-                .collect::<Vec<_>>();
-            if !exclusive_scripts.is_empty() {
-                exclusive_build_scripts.insert(index, exclusive_scripts);
-            }
-        }
+        unused_dependencies.insert(build_runner.bcx.unit_to_index[&dependency.unit]);
     }
 
-    (unused_dependencies, exclusive_build_scripts)
+    unused_dependencies
 }
 
 /// Whether user-controlled compiler arguments can add untracked linker inputs.
@@ -1145,9 +1207,10 @@ fn rustc(
 
     let outputs = build_runner.outputs(unit)?;
     let root = build_runner.files().output_dir(unit);
-    let relink_cache = (build_runner.bcx.gctx.cli_unstable().relink_only()
-        && fingerprint::unit_can_use_relink_only(build_runner, unit)
-        && matches!(build_runner.lto[unit], lto::Lto::Off | lto::Lto::OnlyObject))
+    let unstable = build_runner.bcx.gctx.cli_unstable();
+    let reuse_codegen = unstable.relink_only();
+    let relink_cache = (unstable.collect_relink_cache()
+        && fingerprint::unit_can_use_relink_only(build_runner, unit))
     .then(|| {
         outputs
             .iter()
@@ -1210,19 +1273,6 @@ fn rustc(
             .clone();
         (completion, name)
     });
-    let (mut unused_workspace_dependencies, workspace_build_scripts) = workspace_integration_proof
-        .as_ref()
-        .map(|unused_extern_names| {
-            unused_integration_workspace_dependencies(build_runner, unit, unused_extern_names)
-        })
-        .unwrap_or_default();
-    if let Some((dependency, extern_name)) = unused_integration_dependency
-        && workspace_integration_proof
-            .as_ref()
-            .is_some_and(|unused_extern_names| unused_extern_names.contains(&extern_name))
-    {
-        unused_workspace_dependencies.insert(dependency);
-    }
     if let Some(cache) = &relink_cache {
         // Preserve the codegen objects referenced by the cached `.rlink`, and
         // keep them outside the dependency search directory while completing
@@ -1405,20 +1455,24 @@ fn rustc(
                 return true;
             };
             let script_outputs = build_script_outputs.lock().unwrap();
-            build_scripts
-                .to_link
-                .iter()
-                .filter(|(package_id, _)| *package_id == current_id)
-                .all(|(_, metadata)| {
-                    script_outputs.get(*metadata).is_some_and(|output| {
-                        output.library_paths.is_empty()
-                            && output.library_links.is_empty()
-                            && !output
-                                .linker_args
-                                .iter()
-                                .any(|(link_target, _)| link_target.applies_to(&target, mode))
-                    })
+            build_scripts.to_link.iter().all(|(package_id, metadata)| {
+                if *package_id != current_id {
+                    // add_native_deps forwards every dependency's search paths to
+                    // the linker, even when the test does not use its Rust library.
+                    return mode != CompileMode::Test
+                        || script_outputs
+                            .get(*metadata)
+                            .is_some_and(|output| output.library_paths.is_empty());
+                }
+                script_outputs.get(*metadata).is_some_and(|output| {
+                    output.library_paths.is_empty()
+                        && output.library_links.is_empty()
+                        && !output
+                            .linker_args
+                            .iter()
+                            .any(|(link_target, _)| link_target.applies_to(&target, mode))
                 })
+            })
         });
         let early_test = if let Some((completion, _)) = &early_test
             && (unused_integration_dependency.is_none() || completion.is_finished())
@@ -1429,25 +1483,6 @@ fn rustc(
         } else {
             early_test
         };
-        if unused_integration_dependency.is_some() && !workspace_build_scripts.is_empty() {
-            let script_outputs = build_script_outputs.lock().unwrap();
-            unused_workspace_dependencies.retain(|dependency| {
-                workspace_build_scripts
-                    .get(dependency)
-                    .is_none_or(|scripts| {
-                        scripts.iter().all(|metadata| {
-                            script_outputs.get(*metadata).is_some_and(|output| {
-                                output.library_paths.is_empty()
-                                    && output.library_links.is_empty()
-                                    && !output.linker_args.iter().any(|(link_target, _)| {
-                                        link_target.applies_to(&target, mode)
-                                    })
-                            })
-                        })
-                    })
-            });
-        }
-
         let observes_foreign_span = fingerprint
             .as_ref()
             .is_some_and(|fp| fp.observes_foreign_span());
@@ -1464,28 +1499,10 @@ fn rustc(
                     .collect::<Vec<_>>()
             );
 
-            let skip_unused_integration_dependency =
-                unused_integration_dependency.is_some_and(|(dependency, extern_name)| {
-                    fingerprint::can_skip_unused_integration_dependency(fp, dependency)
-                        && relink_cache
-                            .as_ref()
-                            .is_some_and(|cache| cache.proves_unused_extern(extern_name))
-                });
-            let skip_unused_workspace_dependencies = unused_integration_dependency.is_some()
-                && fingerprint::can_skip_unused_workspace_integration_dependencies(
-                    fp,
-                    &unused_workspace_dependencies,
-                )
-                && relink_cache.as_ref().is_some_and(|cache| {
-                    cache.unused_extern_names() == workspace_integration_proof
-                });
-            let skip_unused_integration_dependency =
-                skip_unused_integration_dependency || skip_unused_workspace_dependencies;
-
             if early_test.is_none()
                 && deferred_dev_names.is_empty()
-                && ((can_skip_compilation && fingerprint::can_skip_due_to_early_cutoff(fp))
-                    || skip_unused_integration_dependency)
+                && can_skip_compilation
+                && fingerprint::can_skip_due_to_early_cutoff(fp)
             {
                 let essential_outputs = outputs
                     .iter()
@@ -1520,9 +1537,6 @@ fn rustc(
                             );
                         }
                     }
-                    if skip_unused_integration_dependency && let Some(cache) = &relink_cache {
-                        cache.refresh_executable()?;
-                    }
                     tracing::info!(
                         "early cutoff: skipping compilation of {} (all deps unchanged)",
                         unit_name
@@ -1539,9 +1553,20 @@ fn rustc(
             }
         }
 
-        let can_relink_dependencies = fingerprint.as_ref().is_some_and(|fingerprint| {
-            fingerprint::can_relink_due_to_early_cutoff(fingerprint, &relinkable_dependencies)
-        });
+        let can_relink_dependencies = reuse_codegen
+            && fingerprint.as_ref().is_some_and(|fingerprint| {
+                // An unused Rust library can leave this test's codegen valid even if its
+                // public API changed. Native inputs are resolved independently by the linker.
+                fingerprint::can_relink_due_to_early_cutoff(fingerprint, &relinkable_dependencies)
+                    || unused_integration_dependency.is_some_and(|(dependency, extern_name)| {
+                        fingerprint::can_relink_unused_integration_dependency(
+                            fingerprint,
+                            dependency,
+                        ) && relink_cache
+                            .as_ref()
+                            .is_some_and(|cache| cache.proves_unused_extern(extern_name))
+                    })
+            });
         let validation_started = Instant::now();
         let use_cached_relink = early_test.is_none()
             && deferred_dev_names.is_empty()
@@ -4582,6 +4607,233 @@ fn rustdoc_dep_info_loc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Path
 mod relink_cache_tests {
     use super::*;
 
+    fn manifest_json() -> CargoResult<Vec<u8>> {
+        let manifest = RelinkCacheManifest {
+            version: RELINK_CACHE_VERSION,
+            rlink: RelinkCacheFile {
+                path: PathBuf::from("quoted-\"-雪.rlink"),
+                blake3: "hash".to_owned(),
+            },
+            executable: RelinkCacheObject {
+                path: PathBuf::from("app"),
+                len: 42,
+                modified_nanos: u64::MAX,
+            },
+            objects: Vec::new(),
+            unused_extern_names: Some(vec!["unused".to_owned()]),
+        };
+        let input_checksum = manifest.input_checksum();
+        Ok(serde_json::to_vec(&CheckedRelinkManifest {
+            input_checksum,
+            proof_checksum: crate::util::hash_u64((input_checksum, &manifest.unused_extern_names)),
+            manifest,
+        })?)
+    }
+
+    #[test]
+    fn relink_manifest_json_matches_streaming_at_size_boundaries() -> CargoResult<()> {
+        let original = manifest_json()?;
+        let expected: serde_json::Value = serde_json::from_slice(&original)?;
+        for size in [
+            original.len(),
+            RELINK_MANIFEST_SLICE_LIMIT as usize,
+            RELINK_MANIFEST_SLICE_LIMIT as usize + 1,
+        ] {
+            let mut bytes = original.clone();
+            bytes.resize(size, b' ');
+            // Include unknown, accurate, stale-short and stale-long file sizes.
+            for len in [
+                None,
+                Some(size as u64),
+                Some(1),
+                Some(size as u64 - 1),
+                Some(size as u64 + 1),
+            ] {
+                let actual = read_relink_manifest_json(std::io::Cursor::new(&bytes), len).unwrap();
+                let streaming: CheckedRelinkManifest =
+                    serde_json::from_reader(BufReader::new(bytes.as_slice()))?;
+                assert_eq!(serde_json::to_value(actual)?, expected);
+                assert_eq!(serde_json::to_value(streaming)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relink_manifest_json_rejects_truncation_trailing_and_invalid_data() -> CargoResult<()> {
+        let original = manifest_json()?;
+        let mut wrong_type: serde_json::Value = serde_json::from_slice(&original)?;
+        wrong_type["version"] = serde_json::json!("not an integer");
+        let mut large_trailing = original.clone();
+        large_trailing.resize(RELINK_MANIFEST_SLICE_LIMIT as usize + 1, b' ');
+        large_trailing.extend_from_slice(b"false");
+        let invalid = [
+            Vec::new(),
+            original[..original.len() - 1].to_vec(),
+            [original.as_slice(), b"{}"].concat(),
+            [original.as_slice(), b"\0"].concat(),
+            serde_json::to_vec(&wrong_type)?,
+            large_trailing,
+        ];
+        for bytes in invalid {
+            for len in [None, Some(bytes.len() as u64), Some(original.len() as u64)] {
+                assert!(read_relink_manifest_json(std::io::Cursor::new(&bytes), len).is_none());
+                assert!(
+                    serde_json::from_reader::<_, CheckedRelinkManifest>(BufReader::new(
+                        bytes.as_slice()
+                    ))
+                    .is_err()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_manifest_decoder_parity(bytes: &[u8], accepted: bool) -> CargoResult<()> {
+        let expected = serde_json::from_slice::<CheckedRelinkManifest>(bytes)
+            .ok()
+            .map(|value| serde_json::to_vec(&value))
+            .transpose()?;
+        assert_eq!(expected.is_some(), accepted);
+        for len in [
+            None,
+            Some(bytes.len() as u64),
+            Some(1),
+            Some(bytes.len() as u64 + 1),
+        ] {
+            let actual = read_relink_manifest_json(std::io::Cursor::new(bytes), len)
+                .map(|value| serde_json::to_vec(&value))
+                .transpose()?;
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relink_manifest_json_preserves_field_and_sequence_behavior() -> CargoResult<()> {
+        let original = manifest_json()?;
+        let mut value: serde_json::Value = serde_json::from_slice(&original)?;
+        value["objects"] = serde_json::json!([{"path": "object.o", "blake3": "hash"}]);
+        let bytes = serde_json::to_vec(&value)?;
+        assert_manifest_decoder_parity(&bytes, true)?;
+        assert_manifest_decoder_parity(&[b" \n\t\r".as_slice(), &bytes].concat(), true)?;
+
+        for field in [
+            "input_checksum",
+            "proof_checksum",
+            "version",
+            "rlink",
+            "executable",
+            "objects",
+        ] {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert_manifest_decoder_parity(&serde_json::to_vec(&missing)?, false)?;
+        }
+        for (field, contents) in value.as_object().unwrap() {
+            let duplicate = format!("{{{}:{},", serde_json::to_string(field)?, contents);
+            assert_manifest_decoder_parity(&[duplicate.as_bytes(), &bytes[1..]].concat(), false)?;
+        }
+
+        let mut optional = value.clone();
+        optional
+            .as_object_mut()
+            .unwrap()
+            .remove("unused_extern_names");
+        assert_manifest_decoder_parity(&serde_json::to_vec(&optional)?, true)?;
+        optional["unused_extern_names"] = serde_json::Value::Null;
+        assert_manifest_decoder_parity(&serde_json::to_vec(&optional)?, true)?;
+        let duplicate_null = b"{\"unused_extern_names\":null,";
+        assert_manifest_decoder_parity(&[duplicate_null.as_slice(), &bytes[1..]].concat(), false)?;
+
+        let mut sequences = value.clone();
+        sequences["rlink"] = serde_json::json!(["recipe.rlink", "hash"]);
+        sequences["executable"] = serde_json::json!(["app", 42, u64::MAX]);
+        sequences["objects"] = serde_json::json!([["object.o", "hash"]]);
+        assert_manifest_decoder_parity(&serde_json::to_vec(&sequences)?, true)?;
+        let root_sequence = serde_json::json!([
+            value["input_checksum"],
+            value["proof_checksum"],
+            value["version"],
+            value["rlink"],
+            value["executable"],
+            value["objects"],
+            value["unused_extern_names"]
+        ]);
+        assert_manifest_decoder_parity(&serde_json::to_vec(&root_sequence)?, false)?;
+        sequences["rlink"] = serde_json::json!(["recipe.rlink", "hash", "extra"]);
+        assert_manifest_decoder_parity(&serde_json::to_vec(&sequences)?, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn relink_manifest_json_preserves_unknown_value_validation() -> CargoResult<()> {
+        let mut value: serde_json::Value = serde_json::from_slice(&manifest_json()?)?;
+        value["objects"] = serde_json::json!([{"path": "object.o", "blake3": "hash"}]);
+        let original = serde_json::to_string(&value)?;
+        let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
+        for (unknown, accepted) in [
+            ("{\"nested\":[null,true,1.5,\"text\"]}", true),
+            ("1e400", false),
+            ("\"\\ud800\"", false),
+            (deep.as_str(), false),
+        ] {
+            for prefix in ["{", "\"rlink\":{", "\"executable\":{", "\"objects\":[{"] {
+                let replacement = format!("{prefix}\"future\":{unknown},");
+                let bytes = original.replacen(prefix, &replacement, 1);
+                assert_manifest_decoder_parity(bytes.as_bytes(), accepted)?;
+            }
+        }
+        let duplicate_unknown = format!("{{\"future\":1,\"future\":null,{}", &original[1..]);
+        assert_manifest_decoder_parity(duplicate_unknown.as_bytes(), true)?;
+        let invalid_utf8 = [
+            b"{\"future\":\"\xff\",".as_slice(),
+            &original.as_bytes()[1..],
+        ]
+        .concat();
+        assert_manifest_decoder_parity(&invalid_utf8, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn relink_manifest_json_keeps_checksum_failures_distinct() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = RelinkCachePaths::new(dir.path().join("app"));
+        let original = manifest_json()?;
+        fs::write(&cache.manifest, &original)?;
+        assert!(cache.read_manifest().unwrap().unused_extern_names.is_some());
+
+        let mut value: serde_json::Value = serde_json::from_slice(&original)?;
+        value["input_checksum"] = serde_json::json!(value["input_checksum"].as_u64().unwrap() ^ 1);
+        fs::write(&cache.manifest, serde_json::to_vec(&value)?)?;
+        assert!(cache.read_manifest().is_none());
+
+        let mut value: serde_json::Value = serde_json::from_slice(&original)?;
+        value["proof_checksum"] = serde_json::json!(value["proof_checksum"].as_u64().unwrap() ^ 1);
+        fs::write(&cache.manifest, serde_json::to_vec(&value)?)?;
+        assert!(cache.read_manifest().unwrap().unused_extern_names.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relink_manifest_reads_and_writes_do_not_follow_a_final_symlink() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = RelinkCachePaths::new(dir.path().join("app"));
+        let target = dir.path().join("manifest.json");
+        let original = manifest_json()?;
+        fs::write(&target, &original)?;
+        std::os::unix::fs::symlink(&target, &cache.manifest)?;
+        assert!(cache.read_manifest().is_none());
+
+        let mut manifest = serde_json::from_slice::<CheckedRelinkManifest>(&original)?.manifest;
+        manifest.unused_extern_names = None;
+        cache.write_manifest(manifest)?;
+        assert_eq!(fs::read(target)?, original);
+        assert!(cache.read_manifest().unwrap().unused_extern_names.is_none());
+        Ok(())
+    }
+
     #[test]
     fn incomplete_object_list_invalidates_relink_manifest() -> CargoResult<()> {
         let dir = tempfile::tempdir()?;
@@ -4600,6 +4852,37 @@ mod relink_cache_tests {
         fs::write(&cache.manifest, serde_json::to_vec(&manifest)?)?;
         fs::remove_file(cache.objects.join("b.o"))?;
         assert!(!cache.is_valid());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_fifos_do_not_wait_for_a_writer() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("out");
+        std::os::unix::fs::symlink(dir.path(), &output)?;
+        let cache = RelinkCachePaths::new(output.join("app"));
+        fs::write(&cache.rlink, b"recipe")?;
+        cached_file(cache.rlink.clone())?;
+        fs::remove_file(&cache.rlink)?;
+        let public_hash = dir.path().join("lib-dep.public-api-hash");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .args([&cache.manifest, &cache.rlink, &public_hash])
+                .status()?
+                .success()
+        );
+
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let misses = fingerprint::read_public_api_hash(&public_hash).is_none()
+                && cache.read_manifest().is_none()
+                && cached_file(cache.rlink.clone()).is_err();
+            let cleared =
+                cache.invalidate().is_ok() && !cache.rlink.exists() && !cache.manifest.exists();
+            send.send(misses && cleared).unwrap();
+        });
+        assert!(receive.recv_timeout(std::time::Duration::from_secs(5))?);
         Ok(())
     }
 }
