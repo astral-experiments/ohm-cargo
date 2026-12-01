@@ -1,7 +1,7 @@
 //! See [`CompilationFiles`].
 
 use crate::util::data_structures::{HashMap, HashSet};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -148,8 +148,18 @@ pub struct CompilationFiles<'a, 'gctx> {
     shared_registry_cache: Option<SharedRegistryCache>,
     /// Metadata hash to use for each unit.
     metas: HashMap<Unit, Metadata>,
+    /// Reuse the directory components shared by a unit's output, fingerprint, and lock paths.
+    unit_paths: HashMap<Unit, UnitPaths>,
+    /// Sorted dependency arguments shared by roots with the same ordered direct dependencies.
+    dependency_search_args: RefCell<HashMap<Vec<Unit>, Vec<OsString>>>,
     /// For each Unit, a list all files produced.
     outputs: HashMap<Unit, OnceCell<Arc<Vec<OutputFile>>>>,
+}
+
+#[derive(Default)]
+struct UnitPaths {
+    hash: OnceCell<String>,
+    directory: OnceCell<String>,
 }
 
 /// Separates verified immutable registry artifacts from workspace-private compiler outputs.
@@ -218,6 +228,11 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             .keys()
             .cloned()
             .map(|unit| (unit, OnceCell::new()))
+            .collect();
+        let unit_paths = metas
+            .keys()
+            .cloned()
+            .map(|unit| (unit, UnitPaths::default()))
             .collect();
         let shared_registry_cache = if build_runner.bcx.ws.shared_registry_cache_enabled() {
             Some({
@@ -547,6 +562,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                 let mut immutable_units = HashMap::default();
                 if trusted_context {
                     let mut eligibility = HashMap::default();
+                    let mut custom_codegen_backends = HashMap::default();
                     for unit in metas.keys() {
                         immutable_units.insert(
                             unit.clone(),
@@ -557,6 +573,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                                 false,
                                 &untrusted_native_tool_packages,
                                 &mut eligibility,
+                                &mut custom_codegen_backends,
                             ),
                         );
                     }
@@ -672,6 +689,8 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             roots: build_runner.bcx.roots.clone(),
             shared_registry_cache,
             metas,
+            unit_paths,
+            dependency_search_args: RefCell::default(),
             outputs,
         }
     }
@@ -695,6 +714,12 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             cache.verified_compiler = false;
             cache.isolated_clippy = false;
             cache.workspace = Layout::shared_workspace_namespace(build_runner.bcx.ws);
+            // Search-path validation used the proposed namespaces. Recompute them
+            // after falling back to private outputs; unit hashes remain unchanged.
+            for paths in self.unit_paths.values_mut() {
+                paths.directory.take();
+            }
+            self.dependency_search_args.get_mut().clear();
         }
 
         Ok(())
@@ -740,7 +765,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                     let path = self
                         .layout(unit.kind)
                         .build_dir()
-                        .build_unit(&self.pkg_dir(unit));
+                        .build_unit(self.pkg_dir(unit));
                     path.strip_prefix(build_root.as_path_unlocked())
                         .map(Path::to_path_buf)
                 })
@@ -784,13 +809,18 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             .metas
             .keys()
             .any(|unit| unit.target.proc_macro() && unit.pkg.package_id().source_id().is_path());
+        let mut custom_codegen_backends = HashMap::default();
         let denied = !cache.trusted_context
             || build_runner.bcx.rustc().workspace_wrapper.is_some()
             || self.metas.keys().any(|unit| {
                 (unit.target.proc_macro()
                     && !unit.pkg.package_id().source_id().is_path()
                     && !self.is_shared_registry_unit(unit))
-                    || unit_uses_custom_codegen_backend(unit, build_runner)
+                    || unit_uses_custom_codegen_backend(
+                        unit,
+                        build_runner,
+                        &mut custom_codegen_backends,
+                    )
             });
         if !prepared && !denied && !local_proc_macro {
             return Ok(());
@@ -977,37 +1007,41 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     ///
     /// Note that some units may share the same directory, so care should be
     /// taken in those cases!
-    fn pkg_dir(&self, unit: &Unit) -> String {
-        let name = unit.pkg.package_id().name();
-        let hash = self.unit_hash(unit);
-        if let Some(cache) = &self.shared_registry_cache {
-            if cache.immutable_units.get(unit).copied().unwrap_or(false) {
-                return format!("registries/{}/{name}/{hash}", cache.rustc);
+    fn pkg_dir(&self, unit: &Unit) -> &str {
+        self.unit_paths[unit].directory.get_or_init(|| {
+            let name = unit.pkg.package_id().name();
+            let hash = self.unit_hash(unit);
+            if let Some(cache) = &self.shared_registry_cache {
+                if cache.immutable_units.get(unit).copied().unwrap_or(false) {
+                    return format!("registries/{}/{name}/{hash}", cache.rustc);
+                }
+                return format!(
+                    "workspaces/{}/{}/{name}/{hash}",
+                    cache.workspace, cache.rustc
+                );
             }
-            return format!(
-                "workspaces/{}/{}/{name}/{hash}",
-                cache.workspace, cache.rustc
-            );
-        }
-        let separator = match self.ws.gctx().cli_unstable().build_dir_new_layout {
-            true => "/",
-            false => "-",
-        };
-        // This function can be somewhat hot, so try to not cause unnecessary allocations here.
-        // Sadly, format! does not currently pre-allocate the correct size.
-        let mut pkg = String::with_capacity(name.len() + separator.len() + hash.len());
-        pkg.push_str(&name);
-        pkg.push_str(&separator);
-        pkg.push_str(&hash);
-        pkg
+            let separator = match self.ws.gctx().cli_unstable().build_dir_new_layout {
+                true => "/",
+                false => "-",
+            };
+            // This function can be somewhat hot, so try to not cause unnecessary allocations here.
+            // Sadly, format! does not currently pre-allocate the correct size.
+            let mut pkg = String::with_capacity(name.len() + separator.len() + hash.len());
+            pkg.push_str(&name);
+            pkg.push_str(separator);
+            pkg.push_str(&hash);
+            pkg
+        })
     }
 
     /// The directory hash to use for a given unit
-    pub fn unit_hash(&self, unit: &Unit) -> String {
-        self.metas[unit]
-            .pkg_dir()
-            .map(|h| h.to_string())
-            .unwrap_or_else(|| self.target_short_hash(unit))
+    pub fn unit_hash(&self, unit: &Unit) -> &str {
+        self.unit_paths[unit].hash.get_or_init(|| {
+            self.metas[unit]
+                .pkg_dir()
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| self.target_short_hash(unit))
+        })
     }
 
     /// Returns the final artifact path for the host (`/…/target/debug`)
@@ -1057,14 +1091,27 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     /// Returns the host `deps` directory path for a given build unit.
     pub fn host_deps(&self, unit: &Unit) -> PathBuf {
         let dir = self.pkg_dir(unit);
-        self.host.build_dir().deps(&dir)
+        self.host.build_dir().deps(dir)
     }
 
     /// Returns the directories where Rust crate dependencies are found for the
     /// specified unit.
     pub fn deps_dir(&self, unit: &Unit) -> PathBuf {
         let dir = self.pkg_dir(unit);
-        self.layout(unit.kind).build_dir().deps(&dir)
+        self.layout(unit.kind).build_dir().deps(dir)
+    }
+
+    /// Reuses only the dependency prefix; the host search path still belongs to each root.
+    pub(crate) fn dependency_search_args(
+        &self,
+        dependencies: Vec<Unit>,
+        make_args: impl FnOnce() -> Vec<OsString>,
+    ) -> Vec<OsString> {
+        self.dependency_search_args
+            .borrow_mut()
+            .entry(dependencies)
+            .or_insert_with(make_args)
+            .clone()
     }
 
     /// Returns the directories where Rust crate dependencies are found for the
@@ -1073,15 +1120,13 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     /// New features should consider using this so we can avoid their migrations.
     pub fn out_dir_new_layout(&self, unit: &Unit) -> PathBuf {
         let dir = self.pkg_dir(unit);
-        self.layout(unit.kind)
-            .build_dir()
-            .out_force_new_layout(&dir)
+        self.layout(unit.kind).build_dir().out_force_new_layout(dir)
     }
 
     /// Directory where the fingerprint for the given unit should go.
     pub fn fingerprint_dir(&self, unit: &Unit) -> PathBuf {
         let dir = self.pkg_dir(unit);
-        self.layout(unit.kind).build_dir().fingerprint(&dir)
+        self.layout(unit.kind).build_dir().fingerprint(dir)
     }
 
     /// The lock location for a given build unit.
@@ -1089,7 +1134,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         let dir = self.pkg_dir(unit);
         self.layout(unit.kind)
             .build_dir()
-            .build_unit(&dir)
+            .build_unit(dir)
             .join(".lock")
     }
 
@@ -1193,9 +1238,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         assert!(!unit.mode.is_run_custom_build());
         assert!(self.metas.contains_key(unit));
         let dir = self.pkg_dir(unit);
-        self.layout(CompileKind::Host)
-            .build_dir()
-            .build_script(&dir)
+        self.layout(CompileKind::Host).build_dir().build_script(dir)
     }
 
     /// Returns the directory for compiled artifacts files.
@@ -1219,7 +1262,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                 invalid
             ),
         };
-        self.layout(unit.kind).build_dir().artifact(&dir, kind)
+        self.layout(unit.kind).build_dir().artifact(dir, kind)
     }
 
     /// Returns the directory where information about running a build script
@@ -1231,7 +1274,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         let dir = self.pkg_dir(unit);
         self.layout(unit.kind)
             .build_dir()
-            .build_script_execution(&dir)
+            .build_script_execution(dir)
     }
 
     /// Returns the "`OUT_DIR`" directory for running a build script.
@@ -1693,6 +1736,7 @@ fn is_immutable_registry_unit(
     permissive_native_runtime: bool,
     untrusted_native_tool_packages: &HashSet<String>,
     eligibility: &mut HashMap<(Unit, bool, bool), bool>,
+    custom_codegen_backends: &mut HashMap<CompileKind, bool>,
 ) -> bool {
     let audited_macro_runtime = audited_macro_runtime || unit.pkg.proc_macro();
     let package_id = unit.pkg.package_id();
@@ -1745,7 +1789,7 @@ fn is_immutable_registry_unit(
                             .audited_proc_macro_packages
                             .contains(&package_id))
             })
-        && !unit_uses_custom_codegen_backend(unit, build_runner)
+        && !unit_uses_custom_codegen_backend(unit, build_runner, custom_codegen_backends)
         && build_runner.unit_deps(unit).iter().all(|dependency| {
             is_immutable_registry_unit(
                 &dependency.unit,
@@ -1754,6 +1798,7 @@ fn is_immutable_registry_unit(
                 permissive_native_runtime,
                 untrusted_native_tool_packages,
                 eligibility,
+                custom_codegen_backends,
             )
         });
     eligibility.insert(cache_key, eligible);
@@ -1763,14 +1808,22 @@ fn is_immutable_registry_unit(
 /// Rejects compiler options and target specifications that can execute opaque external code.
 ///
 /// Response files, dynamic LLVM extensions, custom targets, and linker overrides remain private.
-fn unit_uses_custom_codegen_backend(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> bool {
+fn unit_uses_custom_codegen_backend(
+    unit: &Unit,
+    build_runner: &BuildRunner<'_, '_>,
+    custom_codegen_backends: &mut HashMap<CompileKind, bool>,
+) -> bool {
     let host_sysroot = &build_runner.bcx.target_data.info(CompileKind::Host).sysroot;
     let target_sysroot = &build_runner.bcx.target_data.info(unit.kind).sysroot;
     let host = build_runner.bcx.host_triple();
     if unit.profile.codegen_backend.is_some()
-        || sysroot_has_custom_codegen_backends(host_sysroot, host.as_str())
+        || *custom_codegen_backends
+            .entry(CompileKind::Host)
+            .or_insert_with(|| sysroot_has_custom_codegen_backends(host_sysroot, host.as_str()))
         || (target_sysroot != host_sysroot
-            && sysroot_has_custom_codegen_backends(target_sysroot, host.as_str()))
+            && *custom_codegen_backends.entry(unit.kind).or_insert_with(|| {
+                sysroot_has_custom_codegen_backends(target_sysroot, host.as_str())
+            }))
     {
         return true;
     }
