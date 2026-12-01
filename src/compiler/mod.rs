@@ -1185,12 +1185,18 @@ fn rustc(
     let exec = exec.clone();
 
     let root_output = build_runner.files().host_dest().map(|v| v.to_path_buf());
-    let build_dir = build_runner.bcx.ws.build_dir().into_path_unlocked();
+    let build_dir = build_runner.files().build_root(unit);
     let shared_registry_root = build_runner
         .bcx
         .ws
         .shared_registry_cache_enabled()
-        .then(|| build_dir.clone());
+        .then(|| {
+            build_runner
+                .bcx
+                .ws
+                .configured_build_dir()
+                .into_path_unlocked()
+        });
     let pkg_root = unit.pkg.root().to_path_buf();
     let cwd = rustc
         .get_cwd()
@@ -2027,12 +2033,12 @@ fn link_targets(
         && unit_mode.is_any_test()
         && bcx.ws.shared_registry_cache_enabled())
     .then(|| {
-        let layout = build_runner.files().layout(unit.kind);
-        let build = match layout.artifact_dir() {
-            Some(artifacts) => artifacts.dest().join("build"),
-            None => layout.build_dir().build().to_path_buf(),
-        };
-        build.join(".ohm-test-binaries")
+        build_runner
+            .files()
+            .layout(unit.kind)
+            .build_dir()
+            .build()
+            .join(".ohm-test-binaries")
     });
     let mut target = Target::clone(&unit.target);
     if let TargetSourcePath::Metabuild = target.src_path() {
@@ -2151,8 +2157,11 @@ fn add_plugin_deps(
     shared_registry_root: Option<&Path>,
 ) -> CargoResult<()> {
     let var = paths::dylib_path_envvar();
-    let search_path = rustc.get_env(var).unwrap_or_default();
-    let mut search_path = env::split_paths(&search_path).collect::<Vec<_>>();
+    let existing_search_path = rustc.get_env(var);
+    let mut search_path = existing_search_path
+        .as_deref()
+        .map(|path| env::split_paths(path).collect::<Vec<_>>())
+        .unwrap_or_default();
     for (pkg_id, metadata) in &build_scripts.plugins {
         let output = build_script_outputs
             .get(*metadata)
@@ -2163,8 +2172,10 @@ fn add_plugin_deps(
             shared_registry_root,
         ));
     }
-    let search_path = paths::join_paths(&search_path, var)?;
-    rustc.env(var, &search_path);
+    if existing_search_path.is_some() || !search_path.is_empty() {
+        let search_path = paths::join_paths(&search_path, var)?;
+        rustc.env(var, &search_path);
+    }
     Ok(())
 }
 
@@ -2518,7 +2529,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
 
     let rustdoc_dep_info_loc = rustdoc_dep_info_loc(build_runner, unit);
     let dep_info_loc = fingerprint::dep_info_loc(build_runner, unit);
-    let build_dir = build_runner.bcx.ws.build_dir().into_path_unlocked();
+    let build_dir = build_runner.files().build_root(unit);
     let pkg_root = unit.pkg.root().to_path_buf();
     let cwd = rustdoc
         .get_cwd()
