@@ -2528,15 +2528,28 @@ fn concurrent_shared_registry_independent_leaves(command: &str, different_inputs
 
 #[cargo_test]
 fn shared_registry_cache_unrelated_cold_writer_overlaps_private_compilation() {
-    shared_registry_writer_overlaps_private_compilation(false);
+    shared_registry_writer_overlaps_private_compilation(OverlapSetup::ColdExtra);
 }
 
 #[cargo_test]
 fn shared_registry_cache_unrelated_stale_writer_overlaps_private_compilation() {
-    shared_registry_writer_overlaps_private_compilation(true);
+    shared_registry_writer_overlaps_private_compilation(OverlapSetup::StaleExtra);
 }
 
-fn shared_registry_writer_overlaps_private_compilation(stale: bool) {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cargo_test]
+fn shared_registry_cache_publishes_finished_dependency_during_build() {
+    shared_registry_writer_overlaps_private_compilation(OverlapSetup::RebuildCommon);
+}
+
+#[derive(PartialEq)]
+enum OverlapSetup {
+    ColdExtra,
+    StaleExtra,
+    RebuildCommon,
+}
+
+fn shared_registry_writer_overlaps_private_compilation(setup: OverlapSetup) {
     Package::new("overlap-common", "1.0.0")
         .file("src/lib.rs", "pub const VALUE: &str = \"common\";")
         .publish();
@@ -2607,7 +2620,7 @@ fn shared_registry_writer_overlaps_private_compilation(stale: bool) {
             cargo
         };
         cargo(&projects[0], "before").run();
-        if stale {
+        if setup == OverlapSetup::StaleExtra {
             cargo(&projects[1], "before").run();
         }
         let registries = shared.join("debug/build/registries");
@@ -2625,6 +2638,11 @@ fn shared_registry_writer_overlaps_private_compilation(stale: bool) {
             .join(".lock");
         let common_fingerprint = std::fs::read(&fingerprint).unwrap();
         assert!(!common_fingerprint.is_empty());
+        if setup == OverlapSetup::RebuildCommon {
+            // The first build must recreate the common artifact. The second
+            // must reuse it while the first is still compiling its private root.
+            std::fs::remove_dir_all(common_lock.parent().unwrap().join("out")).unwrap();
+        }
 
         if is_coarse_mtime() {
             sleep_ms(1000);
@@ -2704,11 +2722,13 @@ fn shared_registry_writer_overlaps_private_compilation(stale: bool) {
         assert_eq!(unchanged.unwrap(), common_fingerprint);
 
         let mut shared_writes = 0;
-        for output in &outputs {
-            assert!(
-                !String::from_utf8_lossy(&output.stderr).lines().any(|line| {
-                    line.contains("Running") && line.contains("--crate-name overlap_common ")
-                })
+        for (index, output) in outputs.iter().enumerate() {
+            let compiled_common = String::from_utf8_lossy(&output.stderr).lines().any(|line| {
+                line.contains("Running") && line.contains("--crate-name overlap_common ")
+            });
+            assert_eq!(
+                compiled_common,
+                index == 0 && setup == OverlapSetup::RebuildCommon
             );
             for line in String::from_utf8_lossy(&output.stdout).lines() {
                 let message: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -3431,6 +3451,19 @@ fn shared_registry_cache_allows_nested_builds_with_distinct_target_directories()
                             "{output:?}"
                         );
                     }
+                }
+
+                #[cfg(unix)]
+                {
+                    // A distinct target can still name a lock the waiting parent owns.
+                    let target = PathBuf::from(env::var_os("OHM_NESTED_TARGET_DIRECTORY").unwrap())
+                        .join("linked-lock");
+                    std::fs::create_dir_all(target.join("debug")).unwrap();
+                    std::fs::hard_link(
+                        PathBuf::from(&parent_target).join("debug/.cargo-lock"),
+                        target.join("debug/.cargo-lock"),
+                    ).unwrap();
+                    assert_rejected(run_nested(target.as_os_str(), "shared"));
                 }
 
                 let mut invalid = vec![shared, parent_target.clone()];
@@ -4333,6 +4366,73 @@ fn shared_registry_cache_rejects_global_compiler_wrappers() {
         .with_stderr_does_not_contain("[COMPILING] wrapped-registry v1.0.0")
         .with_stdout_data("19\n")
         .run();
+}
+
+#[cargo_test]
+fn shared_registry_cache_produces_requested_assembly_in_each_workspace() {
+    Package::new("assembly-provider", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 19 }")
+        .publish();
+    let assembly = paths::root().join("output.s");
+    for workspace in ["first", "second"] {
+        let p = project_in(workspace)
+            .file("Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nassembly-provider='1.0.0'\n")
+            .file("src/lib.rs", "")
+            .build();
+        p.shared_registry_cargo("-Zohm-shared-registry-cache rustc -p assembly-provider --")
+            .masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+            .env("CARGO_BUILD_BUILD_DIR", paths::root().join("shared"))
+            .arg(format!("--emit=asm={}", assembly.display()))
+            .run();
+        assert!(std::fs::metadata(&assembly).unwrap().len() > 0);
+        std::fs::remove_file(&assembly).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test(requires = "cc", requires = "ar")]
+fn shared_registry_cache_validates_external_archive_searches() {
+    Package::new("archive-provider", "1.0.0")
+        .file(
+            "src/lib.rs",
+            r#"
+                #[link(name = "choice", kind = "static")]
+                unsafe extern "C" { fn choice() -> i32; }
+                pub fn value() -> i32 { unsafe { choice() } }
+            "#,
+        )
+        .publish();
+    let directory = paths::root().join("native");
+    std::fs::create_dir(&directory).unwrap();
+    for (workspace, value) in [("first", 17), ("second", 42)] {
+        let p = project_in(workspace)
+            .file("Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\narchive-provider='1.0.0'\n")
+            .file("src/main.rs", "fn main() { println!(\"{}\", archive_provider::value()); }")
+            .file("choice.c", &format!("int choice(void) {{ return {value}; }}"))
+            .build();
+        p.process("cc").args(&["-c", "choice.c"]).run();
+        p.process("ar")
+            .arg("crs")
+            .arg(directory.join("libchoice.a"))
+            .arg("choice.o")
+            .run();
+        let cargo = |op| {
+            let mut cmd = p.shared_registry_cargo(&format!("-Zohm-shared-registry-cache {op}"));
+            cmd.masquerade_as_nightly_cargo(&["ohm-shared-registry-cache"])
+                .env("CARGO_BUILD_BUILD_DIR", paths::root().join("shared"))
+                .env(
+                    "CARGO_ENCODED_RUSTFLAGS",
+                    format!("-Lnative={}", directory.display()),
+                );
+            cmd
+        };
+        let mut check = cargo("check");
+        if workspace == "second" {
+            check.with_stderr_does_not_contain("[CHECKING] archive-provider v1.0.0");
+        }
+        check.run();
+        cargo("run").with_stdout_data(format!("{value}\n")).run();
+    }
 }
 
 #[cargo_test]
