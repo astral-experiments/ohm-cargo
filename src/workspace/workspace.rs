@@ -2301,6 +2301,20 @@ pub fn resolve_relative_path(
     rel_path: &str,
 ) -> CargoResult<String> {
     let joined_path = normalize_path(&old_root.join(rel_path));
+    // Workspace members often inherit paths to sibling crates. The destination
+    // is normalized, so an exact parent match leaves just two normal components
+    // to compare. Preserve pathdiff's behavior for other spellings and platforms.
+    #[cfg(all(unix, not(target_os = "cygwin")))]
+    if joined_path.is_absolute()
+        && let Some((parent, name)) = joined_path.to_str().and_then(|s| s.rsplit_once('/'))
+        && let Some((base, member)) = new_root.to_str().and_then(|s| s.rsplit_once('/'))
+        && parent == base
+        && !matches!(member, "" | "." | "..")
+        && !name.is_empty()
+        && name != member
+    {
+        return Ok(format!("../{name}"));
+    }
     match diff_paths(joined_path, new_root) {
         None => Err(anyhow!(
             "`{}` was defined in {} but could not be resolved with {}",
@@ -2318,6 +2332,39 @@ pub fn resolve_relative_path(
                 )
             })?
             .to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod relative_path_tests {
+    use super::*;
+
+    #[test]
+    fn inherited_paths_match_the_normalized_path_difference() {
+        let root = std::env::current_dir().unwrap();
+        for member in [
+            "crates/one",
+            "crates/a b",
+            "crates/π",
+            "other/one",
+            "crates/one/",
+        ] {
+            let member = root.join(member);
+            for path in [
+                "crates/two",
+                "crates/one",
+                "crates/π",
+                "crates/x/../two",
+                "crates/other/src",
+                ".",
+            ] {
+                let expected = diff_paths(normalize_path(&root.join(path)), &member).unwrap();
+                assert_eq!(
+                    resolve_relative_path("dependency", &root, &member, path).unwrap(),
+                    expected.to_str().unwrap(),
+                );
+            }
+        }
     }
 }
 
