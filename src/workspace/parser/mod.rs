@@ -48,6 +48,8 @@ mod embedded;
 #[cfg(feature = "ohm-defaults")]
 pub(crate) mod fast_toml;
 #[cfg(unix)]
+pub(crate) mod published;
+#[cfg(unix)]
 pub(crate) mod registry_cache;
 mod targets;
 
@@ -73,20 +75,40 @@ pub fn read_manifest(
     source_id: SourceId,
     gctx: &GlobalContext,
 ) -> CargoResult<EitherManifest> {
-    let mut warnings = Default::default();
-    let mut errors = Default::default();
-
     let is_embedded = is_embedded(path);
     let contents = read_toml_string(path, is_embedded, gctx)?;
+    #[cfg(unix)]
+    if !is_embedded
+        && gctx.cli_unstable().ohm_defaults()
+        && matches!(
+            source_id.kind(),
+            SourceKind::Registry | SourceKind::SparseRegistry
+        )
+        && let Some(entry) = registry_cache::Entry::registry(gctx, path, &contents)
+    {
+        return entry.read_registry(path, source_id, gctx, contents);
+    }
+    let original_toml = deserialize_without_document(&contents, source_id, gctx)
+        .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx))?;
 
+    prepare_manifest(path, source_id, gctx, is_embedded, contents, original_toml)
+}
+
+fn prepare_manifest(
+    path: &Path,
+    source_id: SourceId,
+    gctx: &GlobalContext,
+    is_embedded: bool,
+    contents: String,
+    original_toml: TomlManifest,
+) -> CargoResult<EitherManifest> {
+    let mut warnings = Default::default();
+    let mut errors = Default::default();
     let keep_document = is_embedded
         || match source_id.kind() {
             SourceKind::Path | SourceKind::LocalRegistry | SourceKind::Directory => true,
             SourceKind::Git(_) | SourceKind::Registry | SourceKind::SparseRegistry => false,
         };
-    let original_toml = deserialize_without_document(&contents, source_id, gctx)
-        .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx))?;
-
     let mut manifest = (|| {
         let empty = Vec::new();
         let cargo_features = original_toml.cargo_features.as_ref().unwrap_or(&empty);
@@ -230,11 +252,16 @@ fn deserialize_without_document(
     if gctx.cli_unstable().ohm_defaults()
         && matches!(
             source_id.kind(),
-            SourceKind::Path | SourceKind::Registry | SourceKind::SparseRegistry
+            SourceKind::Path
+                | SourceKind::Git(_)
+                | SourceKind::Registry
+                | SourceKind::SparseRegistry
         )
     {
         #[cfg(unix)]
-        if let Some(entry) = registry_cache::Entry::new(gctx, contents) {
+        if (!source_id.is_git() || gctx.reused_workspace_resolve.get().is_some())
+            && let Some(entry) = registry_cache::Entry::new(gctx, contents)
+        {
             if let Some(manifest) = entry.read() {
                 return Ok(manifest);
             }
