@@ -740,8 +740,8 @@ fn is_early_cutoff_candidate(fingerprint: &Fingerprint, dirty_reason: &DirtyReas
     is_stale_due_to_dependency(fingerprint) && dirty_reason.is_dependency_only()
 }
 
-/// Returns whether this unit is stale only because one of its dependencies is
-/// stale.
+/// Whether a dependency is the recorded reason for staleness. Local file
+/// checks may still be pending until after prerequisites finish.
 pub fn is_stale_due_to_dependency(fingerprint: &Fingerprint) -> bool {
     matches!(
         fingerprint.fs_status(),
@@ -995,8 +995,8 @@ pub(crate) enum ExistingCheckRoot {
 /// Validates an existing root without hiding the normal rebuild it still requires.
 ///
 /// A missing workspace metadata output can be rebuilt with the saved graph if
-/// the previous compiler fingerprint matches. Local changes are checked before
-/// dependencies, so callers independently validate registry units for dirty roots.
+/// the previous compiler fingerprint matches. A local change can take precedence
+/// over a stale dependency, so callers validate registry units for dirty roots.
 pub(crate) fn existing_check_root(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
@@ -1503,7 +1503,7 @@ pub struct Fingerprint {
     /// Whether a procedural macro read foreign span data during the previous compile.
     #[serde(skip)]
     observes_foreign_span: bool,
-    /// Whether the unit is dirty only because one of its dependencies changed.
+    /// Whether dependency freshness can permit reuse after the local input check.
     #[serde(skip)]
     early_cutoff_candidate: AtomicBool,
     /// Whether metadata used by this unit had already changed in an earlier
@@ -1879,6 +1879,7 @@ impl LocalFingerprint {
         gctx: &GlobalContext,
         worktree_seed: bool,
         checksum_parallelism: ChecksumParallelism<'_>,
+        defer_files: bool,
         observes_foreign_span: &mut bool,
         recheck_dependent_links: &mut bool,
     ) -> CargoResult<Option<StaleItem>> {
@@ -1895,8 +1896,13 @@ impl LocalFingerprint {
                 fingerprint,
             } => {
                 let dep_info = build_root.join(dep_info);
+                let inputs = if defer_files && *fingerprint == FingerprintMethod::Content {
+                    dep_info::Inputs::Deferred
+                } else {
+                    dep_info::Inputs::Ordinary
+                };
                 let Some(info) =
-                    dep_info::parse_dep_info_inputs(pkg_root, build_root, &dep_info, false)?
+                    dep_info::parse_dep_info_inputs(pkg_root, build_root, &dep_info, inputs)?
                 else {
                     return Ok(Some(StaleItem::MissingFile { path: dep_info }));
                 };
@@ -1933,6 +1939,7 @@ impl LocalFingerprint {
                     }));
                 }
                 match fingerprint {
+                    FingerprintMethod::Content if defer_files => Ok(None),
                     FingerprintMethod::Content => Ok(find_stale_file_with_parallelism(
                         mtime_cache,
                         checksum_cache,
@@ -2023,7 +2030,7 @@ impl Fingerprint {
                         &dep_info,
                         info.files.iter().map(|(path, checksum)| (path, *checksum)),
                         FingerprintMethod::Content,
-                        ChecksumMode::Serial(driver_recheck),
+                        ChecksumMode::Recheck(driver_recheck),
                     )
                     .is_none()
             })
@@ -2159,12 +2166,12 @@ impl Fingerprint {
         self.observes_foreign_span
     }
 
-    /// Returns whether this unit is dirty only because of its dependencies.
+    /// Whether dependency freshness can permit reuse after the local input check.
     pub fn is_early_cutoff_candidate(&self) -> bool {
         self.early_cutoff_candidate.load(Ordering::Acquire)
     }
 
-    /// Records whether this unit is dirty only because of its dependencies.
+    /// Records whether the worker should check for early cutoff.
     fn set_early_cutoff_candidate(&self, candidate: bool) {
         self.early_cutoff_candidate
             .store(candidate, Ordering::Release);
@@ -2386,6 +2393,7 @@ impl Fingerprint {
         build_root: &Path,
         cargo_exe: &Path,
         gctx: &GlobalContext,
+        may_defer_files: bool,
         checksum_parallelism: ChecksumParallelism<'_>,
     ) -> CargoResult<()> {
         assert!(!self.fs_status.get_mut().unwrap().up_to_date());
@@ -2426,30 +2434,7 @@ impl Fingerprint {
             pkg_root, max_path, max_mtime
         );
 
-        // Check local inputs before dependencies. If dependency checking
-        // returned first, a simultaneous local source change could be masked
-        // as dependency-only and incorrectly become eligible for early cutoff.
-        let worktree_seed = self.ohm_worktree_namespace.is_some();
-        for local in self.local.get_mut().unwrap().iter() {
-            if let Some(item) = local.find_stale_item(
-                mtime_cache,
-                checksum_cache,
-                checksum_buffer,
-                pkg,
-                build_root,
-                cargo_exe,
-                gctx,
-                worktree_seed,
-                checksum_parallelism,
-                &mut self.observes_foreign_span,
-                self.recheck_dependent_links.get_mut(),
-            )? {
-                item.log();
-                *self.fs_status.get_mut().unwrap() = FsStatus::StaleItem(item);
-                return Ok(());
-            }
-        }
-
+        let mut dependency_status = None;
         for dep in self.deps.iter() {
             // Extract needed data from the dependency's fs_status under the lock,
             // then drop the lock before potentially modifying self.fs_status.
@@ -2490,10 +2475,10 @@ impl Fingerprint {
                     | FsStatus::StaleItem(_)
                     | FsStatus::StaleDependency { .. }
                     | FsStatus::StaleDepFingerprint { .. } => {
-                        *self.fs_status.get_mut().unwrap() = FsStatus::StaleDepFingerprint {
+                        dependency_status = Some(FsStatus::StaleDepFingerprint {
                             unit: dep.fingerprint.index,
-                        };
-                        return Ok(());
+                        });
+                        break;
                     }
                 }
             };
@@ -2520,14 +2505,49 @@ impl Fingerprint {
                     dep.name, dep_mtime, max_mtime, pkg_root
                 );
 
-                *self.fs_status.get_mut().unwrap() = FsStatus::StaleDependency {
+                dependency_status = Some(FsStatus::StaleDependency {
                     unit: dep.fingerprint.index,
                     dep_mtime,
                     max_mtime: *max_mtime,
-                };
+                });
+                break;
+            }
+        }
 
+        // A metadata check behind a stale prerequisite cannot be fresh here.
+        // It either runs rustc or verifies every file again after the prerequisite
+        // finishes. Check the environment and observation markers now, as these
+        // are not covered by the late file check.
+        let defer_files = may_defer_files
+            && matches!(
+                dependency_status,
+                Some(FsStatus::StaleDepFingerprint { .. })
+            );
+        let worktree_seed = self.ohm_worktree_namespace.is_some();
+        for local in self.local.get_mut().unwrap().iter() {
+            if let Some(item) = local.find_stale_item(
+                mtime_cache,
+                checksum_cache,
+                checksum_buffer,
+                pkg,
+                build_root,
+                cargo_exe,
+                gctx,
+                worktree_seed,
+                checksum_parallelism,
+                defer_files,
+                &mut self.observes_foreign_span,
+                self.recheck_dependent_links.get_mut(),
+            )? {
+                item.log();
+                *self.fs_status.get_mut().unwrap() = FsStatus::StaleItem(item);
                 return Ok(());
             }
+        }
+
+        if let Some(status) = dependency_status {
+            *self.fs_status.get_mut().unwrap() = status;
+            return Ok(());
         }
 
         let mut link_mtime = mtimes
@@ -2750,6 +2770,9 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     // `fs_status` field of it.
     let build_root = build_runner.files().build_root(unit);
     let cargo_exe = build_runner.bcx.gctx.cargo_exe()?;
+    let may_defer_files = matches!(unit.mode, CompileMode::Check { test: false })
+        && unit.is_local()
+        && unit_can_use_early_cutoff(build_runner, unit);
     fingerprint.check_filesystem(
         &mut build_runner.mtime_cache,
         &mut build_runner.checksum_cache,
@@ -2758,6 +2781,7 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         &build_root,
         cargo_exe,
         build_runner.bcx.gctx,
+        may_defer_files,
         ChecksumParallelism {
             clippy_driver: build_runner.clippy_driver_checksum.as_deref(),
             #[cfg(unix)]
@@ -3638,14 +3662,15 @@ where
         reference,
         paths,
         fingerprint,
-        ChecksumMode::Serial(None),
+        ChecksumMode::Serial,
     )
 }
 
 enum ChecksumMode<'a> {
     Parallel(ChecksumParallelism<'a>),
-    /// Post-prerequisite rechecks can compare against an earlier driver read.
-    Serial(Option<&'a super::clippy_driver_checksum::ClippyDriverChecksum>),
+    /// A post-prerequisite file list is already keyed by unique paths.
+    Recheck(Option<&'a super::clippy_driver_checksum::ClippyDriverChecksum>),
+    Serial,
 }
 
 /// The ordered consumer selects dirty reasons and commits the checksum-cache prefix.
@@ -3688,7 +3713,8 @@ where
     let paths = paths.into_iter();
     let (parallelism, driver_recheck) = match mode {
         ChecksumMode::Parallel(p) => (Some(p), None),
-        ChecksumMode::Serial(driver) => (None, driver),
+        ChecksumMode::Recheck(driver) => (None, driver),
+        ChecksumMode::Serial => (None, None),
     };
     let (paths, mut prefetched) = if cfg!(unix)
         && fingerprint == FingerprintMethod::Content
@@ -3721,11 +3747,11 @@ where
                         path: path.to_path_buf(),
                     });
                 };
-                let path_buf = path.to_path_buf();
-
-                let path_checksum = match checksum_cache.entry(path_buf) {
-                    Entry::Occupied(o) => *o.get(),
-                    Entry::Vacant(v) => {
+                let entry = (!matches!(mode, ChecksumMode::Recheck(_)))
+                    .then(|| checksum_cache.entry(path.to_path_buf()));
+                let path_checksum = match entry {
+                    Some(Entry::Occupied(o)) => *o.get(),
+                    vacant => {
                         let checksum = prefetched.unwrap_or_else(|| {
                             checksum_metadata(path, file_len)?;
                             let file = File::open(path).map_err(|_| StaleItem::MissingFile {
@@ -3750,7 +3776,12 @@ where
                             )
                         });
                         match checksum {
-                            Ok(checksum) => *v.insert(checksum),
+                            Ok(checksum) => {
+                                if let Some(Entry::Vacant(v)) = vacant {
+                                    v.insert(checksum);
+                                }
+                                checksum
+                            }
                             Err(item) => return Some(item),
                         }
                     }
@@ -4021,7 +4052,7 @@ mod parallel_checksum_tests {
                     &path,
                     [(&path, Some((size as u64, checksum(&contents))))],
                     FingerprintMethod::Content,
-                    ChecksumMode::Serial(None),
+                    ChecksumMode::Serial,
                 )
                 .is_none()
             );

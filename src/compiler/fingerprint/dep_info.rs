@@ -1154,16 +1154,25 @@ pub fn parse_dep_info(
     build_root: &Path,
     dep_info: &Path,
 ) -> CargoResult<Option<RustcDepInfo>> {
-    parse_dep_info_inputs(pkg_root, build_root, dep_info, true)
+    parse_dep_info_inputs(pkg_root, build_root, dep_info, Inputs::All)
 }
 
-/// Ordinary registry freshness does not inspect package sources. A late cutoff must.
+pub(super) enum Inputs {
+    /// Read the environment and markers only. This unit is already stale.
+    Deferred,
+    /// Ordinary freshness excludes immutable registry sources.
+    Ordinary,
+    /// A late cutoff must inspect every recorded input.
+    All,
+}
+
 pub(super) fn parse_dep_info_inputs(
     pkg_root: &Path,
     build_root: &Path,
     dep_info: &Path,
-    include_registry: bool,
+    inputs: Inputs,
 ) -> CargoResult<Option<RustcDepInfo>> {
+    let include_registry = matches!(inputs, Inputs::All);
     let Some(info) = read_dep_info(pkg_root, dep_info, include_registry) else {
         return Ok(None);
     };
@@ -1174,6 +1183,9 @@ pub(super) fn parse_dep_info_inputs(
         make_absolute_path(*ty, pkg_root, build_root, path)
     });
     ret.recheck_dependent_links = info.recheck_dependent_links.is_some();
+    if matches!(inputs, Inputs::Deferred) {
+        return Ok(Some(ret));
+    }
     // The decoded list bounds the number of paths, but ordinary freshness
     // skips the retained registry inputs.
     if include_registry || !info.files.iter().any(|(ty, _, _)| ty.after_prerequisites()) {
@@ -1780,7 +1792,7 @@ mod encoded_dep_info {
                         checksums,
                     )
                     .unwrap();
-                    let info = parse_dep_info_inputs(&pkg, &build, &encoded, false)
+                    let info = parse_dep_info_inputs(&pkg, &build, &encoded, Inputs::Ordinary)
                         .unwrap()
                         .unwrap();
                     assert!(info.recheck_dependent_links);
@@ -2075,7 +2087,7 @@ mod encoded_dep_info {
                 false,
             )
             .unwrap();
-            let early = parse_dep_info_inputs(&package, &target, &record, false)
+            let early = parse_dep_info_inputs(&package, &target, &record, Inputs::Ordinary)
                 .unwrap()
                 .unwrap();
             assert_eq!(early.files.len(), 1);
