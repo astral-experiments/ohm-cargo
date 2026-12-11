@@ -12,9 +12,9 @@ use crate::resolver::{ResolveOpts, ResolveVersion};
 use crate::sources::{IndexSummary, source::QueryKind};
 use crate::util::data_structures::HashSet;
 use crate::util::interning::InternedString;
-use crate::util::{Graph, OptVersionReq, VersionReqMatchMode};
+use crate::util::{CanonicalUrl, Graph, OptVersionReq, VersionReqMatchMode};
 use crate::workspace::registry::{PackageRegistry, Registry};
-use crate::workspace::{Dependency, PackageId, Summary};
+use crate::workspace::{Dependency, GitReference, PackageId, SourceId, Summary};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Selection {
@@ -66,6 +66,115 @@ enum Entry {
 }
 
 impl SelectedPlan {
+    /// Even an unselected patch can change the resolver's preferred candidate.
+    /// Check every registered patch against the manifest and the lockfile, then
+    /// include the complete, unlocked summaries in the selection key.
+    pub(in crate::ops) fn with_patches(
+        fingerprint: u64,
+        ws: &Workspace<'_>,
+        previous: &Resolve,
+        registry: &PackageRegistry<'_>,
+    ) -> Option<u64> {
+        if ws.gctx().may_have_config_patches() {
+            return None;
+        }
+        let declared = ws.root_patch().ok()?;
+        if declared.len() != registry.patches().len() {
+            return None;
+        }
+        // Git source identity ignores the precise revision, and the registry
+        // holds only one checkout per source. Don't depend on query order
+        // to choose between conflicting entries, including unused patches.
+        let mut git_sources = HashMap::default();
+        let mut locked = HashSet::default();
+        for id in previous
+            .iter()
+            .chain(previous.unused_patches().iter().copied())
+            .filter(|id| id.source_id().is_git())
+        {
+            let source = id.source_id();
+            // Registry patch matching uses Default even in prerelease mode.
+            if ws.gctx().cli_unstable().prerelease
+                || !Self::precise_revision(source)
+                || git_sources
+                    .insert(source, source)
+                    .is_some_and(|other| !source.full_eq(other))
+            {
+                return None;
+            }
+            locked.insert(id);
+        }
+        if declared.is_empty() {
+            return Some(fingerprint);
+        }
+        let mut inputs = Vec::new();
+        for (url, declarations) in declared {
+            let url = CanonicalUrl::new(&url).ok()?;
+            let candidates = registry.patches().get(&url)?;
+            if candidates.len() != declarations.len() {
+                return None;
+            }
+            let mut seen = HashSet::default();
+            for patch in declarations {
+                let mut matched = candidates.iter().filter(|s| {
+                    patch.dep.matches(s, VersionReqMatchMode::Default)
+                        && patch.dep.source_id().url() == s.source_id().url()
+                });
+                let summary = matched.next()?;
+                let id = summary.package_id();
+                if matched.next().is_some()
+                    || !seen.insert(id)
+                    || !Self::exact_git(registry, id.source_id(), locked.get(&id)?.source_id())
+                {
+                    return None;
+                }
+                inputs.push((url.clone(), selection_summary_hash(summary)));
+            }
+        }
+        inputs.sort_unstable();
+        let mut hasher = StableHasher::new();
+        (fingerprint, inputs).hash(&mut hasher);
+        Some(Hasher::finish(&hasher))
+    }
+
+    fn precise_revision(source: SourceId) -> bool {
+        let Some(revision) = source.precise_git_fragment() else {
+            return false;
+        };
+        revision.len() == 40
+            && revision.bytes().all(|b| b.is_ascii_hexdigit())
+            && !matches!(source.git_reference(), Some(GitReference::Rev(rev))
+                if rev.len() == 40 && !rev.eq_ignore_ascii_case(revision))
+    }
+
+    fn exact_git(registry: &PackageRegistry<'_>, source: SourceId, locked: SourceId) -> bool {
+        source.full_eq(locked)
+            && Self::precise_revision(source)
+            && registry.loaded_exact_git_source(source)
+    }
+
+    fn locked_edge(
+        registry: &PackageRegistry<'_>,
+        declaration: &Dependency,
+        target: PackageId,
+        mode: VersionReqMatchMode,
+    ) -> bool {
+        if declaration.version_req().locked_version() != Some(target.version()) {
+            return false;
+        }
+        if !registry.patches().is_empty() {
+            let mut patches = registry.matching_patches(declaration);
+            if let Some(patch) = patches.next() {
+                // Registry::query short-circuits only for a unique locked patch.
+                return patches.next().is_none()
+                    && patch.package_id() == target
+                    && patch.source_id().full_eq(target.source_id());
+            }
+        }
+        declaration.matches_id(target, mode)
+            && (!target.source_id().is_git() || declaration.source_id().full_eq(target.source_id()))
+    }
+
     /// The workspace fingerprint includes its complete lockfile, manifests, and resolver configuration.
     /// Distinct member, feature, and dev-dependency selections can coexist in the target directory.
     pub(in crate::ops) fn new(
@@ -74,7 +183,7 @@ impl SelectedPlan {
         roots: &[(Summary, ResolveOpts)],
     ) -> Option<Self> {
         if !cfg!(unix)
-            || !ws.root_patch().ok()?.is_empty()
+            || ws.gctx().may_have_config_patches()
             || !ws.root_replace().is_empty()
             || ws.resolve_publish_time().is_some()
             || ws.gctx().paths_overrides().ok()?.is_some()
@@ -88,7 +197,7 @@ impl SelectedPlan {
         // Resolver 1 applies some CLI flags only to the current member. Key the plan
         // by the package IDs and feature requests passed to the resolver.
         (
-            3u32,
+            4u32,
             fingerprint,
             roots,
             ws.root(),
@@ -248,7 +357,10 @@ impl SelectedPlan {
                         }
                     }
                 };
-                if SelectedSignature::for_summary(&summary, gctx) != pkg.signature {
+                if (id.source_id().is_git()
+                    && !Self::exact_git(registry, summary.source_id(), id.source_id()))
+                    || SelectedSignature::for_summary(&summary, gctx) != pkg.signature
+                {
                     tracing::debug!("the locked source summary changed for {id}");
                     return None;
                 }
@@ -256,7 +368,8 @@ impl SelectedPlan {
                 for (target, ordinal) in pkg.dependencies {
                     let target = *ids.get(target)?;
                     let declaration = summary.dependencies().get(ordinal)?;
-                    if !declaration.matches_id(target, mode) {
+                    if !Self::locked_edge(registry, declaration, target, mode) {
+                        tracing::debug!("the locked declaration changed from {id} to {target}");
                         return None;
                     }
                     edges.entry(target).or_default().insert(declaration.clone());
@@ -286,6 +399,7 @@ impl SelectedPlan {
         &self,
         previous: &Resolve,
         resolved: &Resolve,
+        registry: &PackageRegistry<'_>,
         gctx: &crate::GlobalContext,
     ) -> Option<()> {
         if !resolved.replacements().is_empty() {
@@ -296,17 +410,31 @@ impl SelectedPlan {
             .enumerate()
             .map(|(i, id)| (id, i))
             .collect::<HashMap<_, _>>();
+        let mode = if gctx.cli_unstable().prerelease {
+            VersionReqMatchMode::Prerelease
+        } else {
+            VersionReqMatchMode::Default
+        };
         let mut features = resolved.features_clone();
         let mut packages = Vec::new();
         for id in resolved.iter() {
-            if !(id.source_id().is_path() || id.source_id().is_crates_io()) {
+            let summary = resolved.summary(id);
+            if id.source_id().is_git() {
+                let (locked, _) = ids.get_key_value(&id)?;
+                if !summary.source_id().full_eq(id.source_id())
+                    || !Self::exact_git(registry, id.source_id(), locked.source_id())
+                {
+                    tracing::debug!("the Git source does not match the locked package {id}");
+                    return None;
+                }
+            } else if !(id.source_id().is_path() || id.source_id().is_crates_io()) {
                 return None;
             }
-            let summary = resolved.summary(id);
             let mut dependencies = Vec::new();
             for (target, declarations) in resolved.deps_not_replaced(id) {
                 for decl in declarations {
-                    if decl.version_req().locked_version() != Some(target.version()) {
+                    if !Self::locked_edge(registry, decl, target, mode) {
+                        tracing::debug!("unable to lock the declaration from {id} to {target}");
                         return None;
                     }
                     let ordinal = summary.dependencies().iter().position(|d| d == decl)?;
@@ -403,5 +531,13 @@ pub(super) fn selection_summary_hash(s: &Summary) -> u64 {
         s.pubtime(),
     )
         .hash(&mut hasher);
+    // SourceId's ordinary hash deliberately ignores Git revisions and
+    // canonicalizes URLs. Include the exact source for every declaration.
+    for source in std::iter::once(s.source_id())
+        .chain(s.dependencies().iter().map(Dependency::source_id))
+        .filter(|source| source.is_git())
+    {
+        (source.url().as_str(), source.precise_git_fragment()).hash(&mut hasher);
+    }
     Hasher::finish(&hasher)
 }

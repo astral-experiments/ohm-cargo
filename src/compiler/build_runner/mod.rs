@@ -2568,6 +2568,22 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .collect::<Vec<_>>();
         // Sort for consistent error messages.
         keys.sort_unstable();
+        // Count primary outputs and their aliases before hashing long paths.
+        // Keep the owners alive so the collision table can borrow the paths.
+        let outputs = keys
+            .iter()
+            .map(|unit| self.outputs(unit))
+            .collect::<CargoResult<Vec<_>>>()?;
+        output_collisions.reserve(
+            outputs
+                .iter()
+                .flat_map(|files| files.iter())
+                .map(|output| {
+                    1 + usize::from(output.hardlink.is_some())
+                        + usize::from(output.export_path.is_some())
+                })
+                .sum(),
+        );
         // These are kept separate to retain compatibility with older
         // versions, which generated an error when there was a duplicate lib
         // or bin (but the old code did not check bin<->lib collisions). To
@@ -2577,7 +2593,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         // yet, this retains the old behavior.
         let mut doc_libs = HashMap::default();
         let mut doc_bins = HashMap::default();
-        for unit in keys {
+        for (unit, files) in keys.into_iter().zip(&outputs) {
             if unit.mode.is_doc() && self.is_primary_package(unit) {
                 // These situations have been an error since before 1.0, so it
                 // is not a warning like the other situations.
@@ -2592,8 +2608,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     doc_collision_error(unit, prev)?;
                 }
             }
-            for output in self.outputs(unit)?.iter() {
-                if let Some(other_unit) = output_collisions.insert(output.path.clone(), unit) {
+            for output in files.iter() {
+                if let Some(other_unit) = output_collisions.insert(&output.path, unit) {
                     if unit.mode.is_doc() {
                         // See https://github.com/rust-lang/rust/issues/56169
                         // and https://github.com/rust-lang/rust/issues/61378
@@ -2603,12 +2619,12 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     }
                 }
                 if let Some(hardlink) = output.hardlink.as_ref() {
-                    if let Some(other_unit) = output_collisions.insert(hardlink.clone(), unit) {
+                    if let Some(other_unit) = output_collisions.insert(hardlink, unit) {
                         report_collision(unit, other_unit, hardlink, &suggestion)?;
                     }
                 }
                 if let Some(ref export_path) = output.export_path {
-                    if let Some(other_unit) = output_collisions.insert(export_path.clone(), unit) {
+                    if let Some(other_unit) = output_collisions.insert(export_path, unit) {
                         self.bcx.gctx.shell().print_report(
                             &[Level::WARNING
                                 .secondary_title(format!(

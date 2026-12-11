@@ -148,7 +148,12 @@ pub(crate) fn has_only_member_paths(ws: &Workspace<'_>) -> bool {
     // parsing them, even when the configured patch table is empty.
     if ws.gctx().may_have_config_patches()
         || !ws.root_replace().is_empty()
-        || !ws.root_patch().is_ok_and(|patches| patches.is_empty())
+        || !ws.root_patch().is_ok_and(|patches| {
+            patches
+                .values()
+                .flatten()
+                .all(|patch| patch.dep.source_id().is_git())
+        })
     {
         return false;
     }
@@ -614,6 +619,11 @@ fn resolve_with_previous_plan<'gctx>(
         }
     }
 
+    // Inspect the actual source summaries before lock_patches can replace
+    // their package IDs with the recorded IDs from the lockfile.
+    let plan_fingerprint = workspace_fingerprint
+        .filter(|_| register_patches && avoid_patch_ids.is_empty())
+        .and_then(|key| resolve_cache::SelectedPlan::with_patches(key, ws, previous?, registry));
     if register_patches {
         registry.lock_patches();
     }
@@ -639,7 +649,7 @@ fn resolve_with_previous_plan<'gctx>(
 
     let version = ResolveVersion::with_rust_version(ws.lowest_rust_version());
     let mut plan =
-        workspace_fingerprint.and_then(|key| resolve_cache::SelectedPlan::new(ws, key, &summaries));
+        plan_fingerprint.and_then(|key| resolve_cache::SelectedPlan::new(ws, key, &summaries));
     let mut resolved = ws.gctx().selected_index.scoped(plan.is_some(), || {
         if let Some(cached) = plan.as_mut().and_then(|plan| {
             plan.load(
@@ -664,7 +674,7 @@ fn resolve_with_previous_plan<'gctx>(
             )
             .inspect(|resolved| {
                 if let (Some(plan), Some(previous)) = (plan.as_ref(), previous) {
-                    plan.store(previous, resolved, ws.gctx());
+                    plan.store(previous, resolved, registry, ws.gctx());
                 }
             })
         }

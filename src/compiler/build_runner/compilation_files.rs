@@ -983,7 +983,10 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             .filter(|cache| cache.immutable_units.values().any(|immutable| *immutable))
             .and_then(|cache| cache.compiler_driver.as_deref())
         {
-            let mut directories = HashSet::default();
+            // Deduplicate only identical spellings. A different spelling
+            // of the same path can add a safety check but never remove one.
+            let mut directories = HashSet::<OsString>::default();
+            directories.reserve(self.metas.len());
             return self
                 .metas
                 .keys()
@@ -1002,13 +1005,14 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                     #[cfg(not(windows))]
                     let build_script = None;
 
-                    [self.host_deps(unit), self.deps_dir(unit)]
-                        .into_iter()
+                    // For Host both paths use the same layout and package directory.
+                    std::iter::once(self.host_deps(unit))
+                        .chain((unit.kind != CompileKind::Host).then(|| self.deps_dir(unit)))
                         .chain(root)
                         .chain(build_script)
                 })
                 .all(|directory| {
-                    if !directories.insert(directory.clone()) {
+                    if directories.contains(directory.as_os_str()) {
                         return true;
                     }
                     if !compiler_driver_search_directory_is_safe(&directory, driver) {
@@ -1047,6 +1051,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                         }
                     }
 
+                    directories.insert(directory.into_os_string());
                     true
                 });
         }
