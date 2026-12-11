@@ -171,6 +171,19 @@ pub fn lint_build_results(
         let Some(pkg) = get_package(&build_runner.unused_dep_state, pkg_id) else {
             continue;
         };
+        // Capped dependencies need no manifest lint lookup.
+        if !pkg_id.source_id().is_path() {
+            for (dep_kind, state) in states.iter() {
+                for ext in state.unused_externs.iter().flatten() {
+                    debug!(
+                        "pkg {} v{} ({dep_kind:?}): ignoring unused extern `{ext}`, package is capped",
+                        pkg_id.name(),
+                        pkg_id.version(),
+                    );
+                }
+            }
+            continue;
+        }
         let cargo_lints = crate::diagnostics::cargo_lints(
             pkg.manifest()
                 .normalized_toml()
@@ -184,18 +197,6 @@ pub fn lint_build_results(
             pkg.manifest().unstable_features(),
             build_runner.bcx.gctx,
         );
-        if !pkg_id.source_id().is_path() {
-            for (dep_kind, state) in states.iter() {
-                for ext in state.unused_externs.iter().flatten() {
-                    debug!(
-                        "pkg {} v{} ({dep_kind:?}): ignoring unused extern `{ext}`, package is capped",
-                        pkg_id.name(),
-                        pkg_id.version(),
-                    );
-                }
-            }
-            continue;
-        }
         if level.level == LintLevel::Allow {
             for (dep_kind, state) in states.iter() {
                 for ext in state.unused_externs.iter().flatten() {

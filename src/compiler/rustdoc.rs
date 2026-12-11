@@ -174,6 +174,7 @@ pub fn add_output_format(
 ///
 /// [1]: https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#scrape-examples
 #[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord, Debug, Copy)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 pub enum RustdocScrapeExamples {
     Enabled,
     Disabled,
