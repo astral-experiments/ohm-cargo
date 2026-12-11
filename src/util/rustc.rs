@@ -39,6 +39,7 @@ pub struct Rustc {
     ohm_incremental_codegen: OnceLock<bool>,
     ohm_incremental_mono_partitions: OnceLock<bool>,
     ohm_shared_stages: OnceLock<bool>,
+    ohm_default_probes: OnceLock<bool>,
     ohm_thinlto_cache: OnceLock<bool>,
     bundled_clippy_wrapper: OnceLock<bool>,
 }
@@ -128,6 +129,7 @@ impl Rustc {
             ohm_incremental_codegen: OnceLock::new(),
             ohm_incremental_mono_partitions: OnceLock::new(),
             ohm_shared_stages: OnceLock::new(),
+            ohm_default_probes: OnceLock::new(),
             ohm_thinlto_cache: OnceLock::new(),
             bundled_clippy_wrapper: OnceLock::new(),
         })
@@ -152,6 +154,35 @@ impl Rustc {
         })
     }
 
+    /// Ask an unwrapped Ohm compiler about the common defaults in one
+    /// invocation. Success covers every option. Failure says nothing
+    /// about any one option, so retain the individual compatibility probes.
+    fn supports_ohm_default_probes(&self, gctx: &GlobalContext) -> bool {
+        *self.ohm_default_probes.get_or_init(|| {
+            if !gctx.cli_unstable().ohm_defaults()
+                || self.wrapper.is_some()
+                || self.workspace_wrapper.is_some()
+                || !self.verbose_version.contains("(ohm-")
+                || (self.version.major, self.version.minor) < (1, 100)
+            {
+                return false;
+            }
+            let mut process = self.process();
+            if apply_env_config(gctx, &mut process).is_err() {
+                return false;
+            }
+            process.args(&[
+                "-Zohm-check-relink-inputs",
+                "-Zohm-caller-local-cgus",
+                "-Zohm-stable-cgu-merging",
+                "-Zohm-incremental-mono-partitions",
+                "-Zohm-shared-stages",
+                "--print=sysroot",
+            ]);
+            self.cached_output(&process, 0).is_ok()
+        })
+    }
+
     /// Whether rustc marks native units whose assembler may open untracked files.
     pub(crate) fn supports_relink_input_checks(
         &self,
@@ -165,6 +196,9 @@ impl Rustc {
             &self.ohm_relink_inputs
         };
         *cache.get_or_init(|| {
+            if self.supports_ohm_default_probes(gctx) {
+                return true;
+            }
             let mut process = if wrapped {
                 self.workspace_process()
             } else {
@@ -187,6 +221,9 @@ impl Rustc {
     /// cache so older or custom compilers retain their ordinary behavior.
     pub fn supports_ohm_incremental_codegen(&self, gctx: &GlobalContext) -> bool {
         *self.ohm_incremental_codegen.get_or_init(|| {
+            if self.supports_ohm_default_probes(gctx) {
+                return true;
+            }
             let mut process = self.workspace_process();
             if let Err(error) = apply_env_config(gctx, &mut process) {
                 debug!("unable to configure incremental codegen capability probe: {error}");
@@ -206,6 +243,9 @@ impl Rustc {
     /// retains those optimizations when it cannot support this additional default.
     pub fn supports_ohm_incremental_mono_partitions(&self, gctx: &GlobalContext) -> bool {
         *self.ohm_incremental_mono_partitions.get_or_init(|| {
+            if self.supports_ohm_default_probes(gctx) {
+                return true;
+            }
             let mut process = self.workspace_process();
             if let Err(error) = apply_env_config(gctx, &mut process) {
                 debug!("unable to configure monomorphization partition capability probe: {error}");
@@ -221,6 +261,9 @@ impl Rustc {
     /// Whether this compiler tracks check/build output mode as a query dependency.
     pub fn supports_ohm_shared_stages(&self, gctx: &GlobalContext) -> bool {
         *self.ohm_shared_stages.get_or_init(|| {
+            if self.supports_ohm_default_probes(gctx) {
+                return true;
+            }
             // Units compiled through a workspace wrapper do not share stages.
             let mut process = self.process();
             if let Err(error) = apply_env_config(gctx, &mut process) {
