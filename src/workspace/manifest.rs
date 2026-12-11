@@ -701,6 +701,13 @@ impl Manifest {
         self.document.clone()
     }
 
+    /// Only spans derived from these exact bytes can be reused. API callers
+    /// can pass an independent, pre-parsed document to `Manifest::new`.
+    #[cfg(unix)]
+    pub(crate) fn document_source(&self) -> Option<&str> {
+        self.document.as_deref()?.contents.as_deref()
+    }
+
     /// The [`TomlManifest`] as parsed from [`Manifest::document`]
     pub fn original_toml(&self) -> Option<&TomlManifest> {
         self.original_toml.as_deref()
@@ -917,6 +924,14 @@ impl VirtualManifest {
             .as_deref()
             .or_else(|| self.lazy_document.as_deref().map(ManifestDocument::get))
     }
+    #[cfg(unix)]
+    pub(crate) fn document_source(&self) -> Option<&str> {
+        if self.document.is_some() {
+            return None;
+        }
+        self.lazy_document.as_deref()?.contents.as_deref()
+    }
+
     /// The [`TomlManifest`] as parsed from [`VirtualManifest::document`]
     pub fn original_toml(&self) -> Option<&TomlManifest> {
         self.original_toml.as_deref()

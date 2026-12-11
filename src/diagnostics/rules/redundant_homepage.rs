@@ -108,36 +108,53 @@ fn lint_package_inner(
         return Ok(());
     };
 
-    let document = manifest.document();
     let contents = manifest.contents();
     let level = lint_level.to_diagnostic_level();
     let emitted_source = LINT.emitted_source(lint_level, source);
 
-    let mut primary = Group::with_title(level.primary_title(format!(
-        "`package.homepage` is redundant with `package.{other_field}`"
-    )));
-    if let Some(document) = document
-        && let Some(contents) = contents
-        && let Some(span) = get_key_value_span(document, &["package", "homepage"])
-    {
-        let mut snippet = Snippet::source(contents)
-            .path(manifest_path)
-            .annotation(AnnotationKind::Primary.span(span.value));
-        if let Some(span) = get_key_value_span(document, &["package", other_field]) {
-            snippet = snippet.annotation(AnnotationKind::Context.span(span.value));
-        }
-        primary = primary.element(snippet);
-    } else {
-        primary = primary.element(Origin::path(manifest_path));
-    }
-    primary = primary.element(Level::NOTE.message(emitted_source));
-    let mut report = vec![primary];
-    let help =
-        Group::with_title(Level::HELP.secondary_title("consider removing `package.homepage`"));
-    report.push(help);
+    // Workspace inheritance can change which field matches even
+    // when the local file is unchanged.
+    #[cfg(unix)]
+    let source = manifest.document_source();
+    #[cfg(not(unix))]
+    let source = None;
+    pkg_stats.manifest_lint(
+        gctx,
+        lint_level,
+        source,
+        &[
+            "redundant-homepage-v1",
+            manifest_path,
+            other_field,
+            &emitted_source,
+        ],
+        || {
+            let document = manifest.document();
+            let mut primary = Group::with_title(level.primary_title(format!(
+                "`package.homepage` is redundant with `package.{other_field}`"
+            )));
+            if let Some(document) = document
+                && let Some(contents) = contents
+                && let Some(span) = get_key_value_span(document, &["package", "homepage"])
+            {
+                let mut snippet = Snippet::source(contents)
+                    .path(manifest_path)
+                    .annotation(AnnotationKind::Primary.span(span.value));
+                if let Some(span) = get_key_value_span(document, &["package", other_field]) {
+                    snippet = snippet.annotation(AnnotationKind::Context.span(span.value));
+                }
+                primary = primary.element(snippet);
+            } else {
+                primary = primary.element(Origin::path(manifest_path));
+            }
+            primary = primary.element(Level::NOTE.message(emitted_source.as_str()));
+            let mut report = vec![primary];
+            let help = Group::with_title(
+                Level::HELP.secondary_title("consider removing `package.homepage`"),
+            );
+            report.push(help);
 
-    pkg_stats.record_lint(lint_level);
-    gctx.shell().print_report(&report, lint_level.force())?;
-
-    Ok(())
+            report
+        },
+    )
 }
