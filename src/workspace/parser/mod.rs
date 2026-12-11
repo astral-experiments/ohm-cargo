@@ -2678,7 +2678,7 @@ fn to_dependency_source_id<P: ResolveToPath + Clone>(
             if manifest_ctx.source_id.is_path() {
                 let path = manifest_ctx.file.parent().unwrap().join(path);
                 let path = paths::normalize_path(&path);
-                SourceId::for_path(&path)
+                manifest_ctx.gctx.path_source_id(path)
             } else {
                 Ok(manifest_ctx.source_id)
             }
