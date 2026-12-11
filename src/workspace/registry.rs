@@ -534,6 +534,29 @@ impl<'gctx> PackageRegistry<'gctx> {
         &self.patches
     }
 
+    // Match by the URL being patched and the actual package name, even
+    // when the dependency or the patch is renamed in its manifest.
+    pub(crate) fn matching_patches<'a>(
+        &'a self,
+        dep: &'a Dependency,
+    ) -> impl Iterator<Item = &'a Summary> {
+        self.patches
+            .get(dep.source_id().canonical_url())
+            .into_iter()
+            .flatten()
+            .filter(move |s| {
+                dep.matches_ignoring_source(s.package_id(), VersionReqMatchMode::Default)
+            })
+    }
+
+    /// A locked package ID alone does not identify the loaded Git checkout.
+    pub(crate) fn loaded_exact_git_source(&self, id: SourceId) -> bool {
+        self.sources
+            .borrow()
+            .get(id)
+            .is_some_and(|s| !s.is_replaced() && s.requires_precise() && s.source_id().full_eq(id))
+    }
+
     /// Loads the [`Source`] for a given [`SourceId`] to this registry, making
     /// them available to resolution.
     fn load(&self, source_id: SourceId, kind: Kind) -> CargoResult<()> {
@@ -690,17 +713,7 @@ impl<'gctx> Registry for PackageRegistry<'gctx> {
         // that we don't use `dep.matches(..)` because the patches, by definition,
         // come from a different source. This means that `dep.matches(..)` will
         // always return false, when what we really care about is the name/version match.
-        let mut patches = Vec::<Summary>::new();
-        if let Some(extra) = self.patches.get(dep.source_id().canonical_url()) {
-            patches.extend(
-                extra
-                    .iter()
-                    .filter(|s| {
-                        dep.matches_ignoring_source(s.package_id(), VersionReqMatchMode::Default)
-                    })
-                    .cloned(),
-            );
-        }
+        let mut patches = self.matching_patches(dep).cloned().collect::<Vec<_>>();
 
         // A crucial feature of the `[patch]` feature is that we don't query the
         // actual registry if we have a "locked" dependency. A locked dep basically
