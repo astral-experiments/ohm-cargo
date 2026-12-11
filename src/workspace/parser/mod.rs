@@ -272,7 +272,7 @@ mod tests {
         let mut first = vec!["unrelated warning".to_owned()];
         let mut second = Vec::new();
         let flags = table.rustflags(&mut first).unwrap();
-        assert_eq!(flags, ["--warn=unused-variables"]);
+        assert_eq!(flags.as_slice(), ["--warn=unused-variables"]);
         assert_eq!(table.rustflags(&mut second).unwrap(), flags);
         assert_eq!(second.len(), 1);
         assert_eq!(second, first[1..]);
@@ -1183,18 +1183,18 @@ struct WorkspaceLints {
 #[derive(Debug)]
 struct PreparedLints {
     warnings: Vec<String>,
-    rustflags: Vec<String>,
+    rustflags: Arc<Vec<String>>,
 }
 
 impl WorkspaceLints {
-    fn rustflags(&self, warnings: &mut Vec<String>) -> CargoResult<Vec<String>> {
+    fn rustflags(&self, warnings: &mut Vec<String>) -> CargoResult<Arc<Vec<String>>> {
         if let Some(prepared) = self.prepared.get() {
             warnings.extend_from_slice(&prepared.warnings);
             return Ok(prepared.rustflags.clone());
         }
         let start = warnings.len();
         verify_lints(Some(&self.source), warnings)?;
-        let rustflags = lints_to_rustflags(&self.source)?;
+        let rustflags = Arc::new(lints_to_rustflags(&self.source)?);
         self.prepared.get_or_init(|| PreparedLints {
             warnings: warnings[start..].to_owned(),
             rustflags: rustflags.clone(),
@@ -1812,7 +1812,10 @@ fn to_real_manifest_inner(
     let patch = patch(&normalized_toml, &mut manifest_ctx, &features)?;
 
     {
-        let mut names_sources = BTreeMap::new();
+        let mut names_sources = crate::util::data_structures::HashMap::with_capacity_and_hasher(
+            deps.len(),
+            Default::default(),
+        );
         for dep in &deps {
             let name = dep.name_in_toml();
             let prev = names_sources.insert(name, dep.source_id());
@@ -1834,9 +1837,9 @@ fn to_real_manifest_inner(
         .expect("previously normalized")
     {
         verify_lints(Some(lints), warnings)?;
-        lints_to_rustflags(lints)?
+        Arc::new(lints_to_rustflags(lints)?)
     } else {
-        Vec::new()
+        Arc::default()
     };
 
     let hints = normalized_toml.hints.clone();
@@ -2260,6 +2263,10 @@ fn validate_dependencies(
     };
 
     for (name_in_toml, v) in dependencies.iter() {
+        let unused = v.unused_keys();
+        if unused.is_empty() {
+            continue;
+        }
         let kind_name = match kind {
             Some(k) => k.kind_table(),
             None => "dependencies",
@@ -2269,7 +2276,7 @@ fn validate_dependencies(
         } else {
             kind_name.to_string()
         };
-        unused_dep_keys(name_in_toml, &table_in_toml, v.unused_keys(), warnings);
+        unused_dep_keys(name_in_toml, &table_in_toml, unused, warnings);
     }
     Ok(())
 }
@@ -2293,6 +2300,7 @@ fn gather_dependencies(
         return Ok(());
     };
 
+    manifest_ctx.deps.reserve(dependencies.len());
     for (n, v) in dependencies.iter() {
         let resolved = v.normalized().expect("previously normalized");
         let dep = dep_to_dependency(&resolved, n, manifest_ctx, kind)?;
@@ -2520,10 +2528,18 @@ fn dep_to_dependency<P: ResolveToPath + Clone>(
 
     let version = orig.version.as_deref();
     let mut dep = Dependency::parse(pkg_name, version, new_source_id)?;
-    dep.set_features(orig.features.iter().flatten())
-        .set_default_features(orig.default_features().unwrap_or(true))
-        .set_optional(orig.optional.unwrap_or(false))
-        .set_platform(manifest_ctx.platform.clone());
+    if let Some(features) = &orig.features {
+        dep.set_features(features);
+    }
+    if orig.default_features() == Some(false) {
+        dep.set_default_features(false);
+    }
+    if orig.optional == Some(true) {
+        dep.set_optional(true);
+    }
+    if let Some(platform) = &manifest_ctx.platform {
+        dep.set_platform(Some(platform.clone()));
+    }
     if let Some(registry) = &orig.registry {
         let registry_id = SourceId::alt_registry(manifest_ctx.gctx, registry)?;
         dep.set_registry_id(registry_id);

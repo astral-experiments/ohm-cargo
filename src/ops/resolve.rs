@@ -143,7 +143,7 @@ pub fn resolve_ws<'a>(ws: &Workspace<'a>, dry_run: bool) -> CargoResult<(Package
 
 /// Lockfile decoding walks path dependencies. Workspace members are already
 /// loaded, but an external manifest that failed to load could appear on retry.
-fn has_only_member_paths(ws: &Workspace<'_>) -> bool {
+pub(crate) fn has_only_member_paths(ws: &Workspace<'_>) -> bool {
     // Parsing config patches again can repeat diagnostics. Fall back without
     // parsing them, even when the configured patch table is empty.
     if ws.gctx().may_have_config_patches()
