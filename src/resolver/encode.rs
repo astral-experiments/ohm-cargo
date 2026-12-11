@@ -114,8 +114,8 @@
 use super::{Resolve, ResolveVersion};
 use crate::util::data_structures::{HashMap, HashSet};
 use crate::util::errors::CargoResult;
+use crate::util::internal;
 use crate::util::interning::InternedString;
-use crate::util::{Graph, internal};
 use crate::workspace::{Dependency, GitReference, Package, PackageId, Patch, SourceId, Workspace};
 use anyhow::{Context as _, bail};
 use cargo_util_schemas::lockfile::{
@@ -123,6 +123,7 @@ use cargo_util_schemas::lockfile::{
     TomlLockfileSourceId,
 };
 use serde::ser;
+use std::collections::BTreeMap;
 use tracing::debug;
 
 /// Convert a `Cargo.lock` to a Resolve.
@@ -317,11 +318,12 @@ pub fn into_resolve(
         }
     };
 
-    let mut g = Graph::new();
-
+    // Distinct encodings can resolve to the same PackageId. As in
+    // Graph::link, retain the first key and merge all its children.
+    let mut nodes = BTreeMap::<PackageId, Vec<PackageId>>::new();
     for (id, pkg) in &live_pkgs {
         let deps = pkg.dependencies.iter().flatten().filter_map(&mut lookup_id);
-        g.add_with_children(*id, deps);
+        nodes.entry(*id).or_default().extend(deps);
     }
 
     let replacements = {
@@ -405,42 +407,30 @@ pub fn into_resolve(
     if original.ends_with('\n')
         && !original.ends_with("\n\n")
         && version == ResolveVersion::V1
-        && g.iter().count() == 1
+        && nodes.len() == 1
     {
         version = ResolveVersion::V2;
     }
 
-    return Ok(Resolve::new(
-        g,
+    return Ok(Resolve::from_lockfile(
+        nodes,
         replacements,
-        HashMap::default(),
         checksums,
         metadata,
         unused_patches,
         version,
-        HashMap::default(),
     ));
 
     fn get_source_id<'a>(
         path_deps: &'a HashMap<String, HashMap<semver::Version, SourceId>>,
         pkg: &'a TomlLockfileDependency,
     ) -> Option<&'a SourceId> {
-        path_deps.iter().find_map(|(name, version_source)| {
-            if name != &pkg.name || version_source.len() == 0 {
-                return None;
-            }
-            if version_source.len() == 1 {
-                return Some(version_source.values().next().unwrap());
-            }
-            // If there are multiple candidates for the same name, it needs to be determined by combining versions (See #13405).
-            if let Ok(pkg_version) = pkg.version.parse::<semver::Version>() {
-                if let Some(source_id) = version_source.get(&pkg_version) {
-                    return Some(source_id);
-                }
-            }
-
-            None
-        })
+        let sources = path_deps.get(&pkg.name)?;
+        if sources.len() == 1 {
+            return sources.values().next();
+        }
+        // Disambiguate multiple candidates by version (see #13405).
+        sources.get(&pkg.version.parse::<semver::Version>().ok()?)
     }
 }
 

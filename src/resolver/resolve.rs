@@ -9,7 +9,47 @@ use crate::workspace::dependency::DepKind;
 use crate::workspace::{Dependency, PackageId, PackageIdSpec, PackageIdSpecQuery, Summary, Target};
 use cargo_util_schemas::lockfile::TomlLockfileMetadata;
 use std::borrow::Borrow;
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::fmt;
+
+type PackageGraph = Graph<PackageId, HashSet<Dependency>>;
+
+/// A lockfile records only the endpoints of each edge. Keep its ordered
+/// adjacency lists compact for the common read-only operations during
+/// resolution. The full persistent graph is still used for annotated edges,
+/// and built on demand for less frequent operations such as path diagnostics.
+enum ResolveGraph {
+    Full(PackageGraph),
+    Locked {
+        nodes: BTreeMap<PackageId, Vec<PackageId>>,
+        empty: HashSet<Dependency>,
+        expanded: OnceCell<PackageGraph>,
+    },
+}
+
+impl ResolveGraph {
+    fn expanded(&self) -> &PackageGraph {
+        match self {
+            Self::Full(graph) => graph,
+            Self::Locked {
+                nodes, expanded, ..
+            } => expanded.get_or_init(|| {
+                let mut graph = Graph::new();
+                for (&parent, children) in nodes {
+                    graph.add_with_children(parent, children.iter().copied());
+                }
+                graph
+            }),
+        }
+    }
+}
+
+impl PartialEq for ResolveGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.expanded() == other.expanded()
+    }
+}
 
 /// Represents a fully-resolved package dependency graph. Each node in the graph
 /// is a package and edges represent dependencies between packages.
@@ -20,7 +60,7 @@ pub struct Resolve {
     /// A graph, whose vertices are packages and edges are dependency specifications
     /// from `Cargo.toml`. We need a `HashSet` here because the same package
     /// might be present in both `[dependencies]` and `[build-dependencies]`.
-    graph: Graph<PackageId, HashSet<Dependency>>,
+    graph: ResolveGraph,
     /// Replacements from the `[replace]` table.
     replacements: HashMap<PackageId, PackageId>,
     /// Inverted version of `replacements`.
@@ -179,7 +219,7 @@ impl Resolve {
             .collect();
 
         Resolve {
-            graph,
+            graph: ResolveGraph::Full(graph),
             replacements,
             features,
             checksums,
@@ -192,18 +232,49 @@ impl Resolve {
         }
     }
 
+    pub(super) fn from_lockfile(
+        mut nodes: BTreeMap<PackageId, Vec<PackageId>>,
+        replacements: HashMap<PackageId, PackageId>,
+        checksums: HashMap<PackageId, Option<String>>,
+        metadata: TomlLockfileMetadata,
+        unused_patches: Vec<PackageId>,
+        version: ResolveVersion,
+    ) -> Self {
+        for children in nodes.values_mut() {
+            // Stable sorting retains the first edge with a particular key.
+            children.sort();
+            children.dedup();
+        }
+        Self {
+            reverse_replacements: replacements.iter().map(|(&p, &r)| (r, p)).collect(),
+            public_dependencies: nodes.keys().map(|&p| (p, HashSet::default())).collect(),
+            graph: ResolveGraph::Locked {
+                nodes,
+                empty: HashSet::default(),
+                expanded: OnceCell::new(),
+            },
+            replacements,
+            features: HashMap::default(),
+            checksums,
+            metadata,
+            unused_patches,
+            version,
+            summaries: HashMap::default(),
+        }
+    }
+
     /// Resolves one of the paths from the given dependent package up to
     /// the root.
     pub fn path_to_top<'a>(
         &'a self,
         pkg: &'a PackageId,
     ) -> Vec<(&'a PackageId, Option<&'a HashSet<Dependency>>)> {
-        self.graph.path_to_top(pkg)
+        self.graph.expanded().path_to_top(pkg)
     }
 
     pub fn register_used_patches<'a>(&mut self, patches: impl Iterator<Item = &'a Summary>) {
         for summary in patches {
-            if !self.graph.contains(&summary.package_id()) {
+            if !self.contains(&summary.package_id()) {
                 self.unused_patches.push(summary.package_id())
             };
         }
@@ -309,19 +380,28 @@ unable to verify that `{0}` is the same as when the lockfile was generated
         PackageId: Borrow<Q>,
         Q: Ord + Eq,
     {
-        self.graph.contains(k)
+        match &self.graph {
+            ResolveGraph::Full(graph) => graph.contains(k),
+            ResolveGraph::Locked { nodes, .. } => nodes.contains_key(k),
+        }
     }
 
     pub fn sort(&self) -> Vec<PackageId> {
-        self.graph.sort()
+        self.graph.expanded().sort()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = PackageId> + '_ {
-        self.graph.iter().cloned()
+        match &self.graph {
+            ResolveGraph::Full(graph) => itertools::Either::Left(graph.iter().copied()),
+            ResolveGraph::Locked { nodes, .. } => itertools::Either::Right(nodes.keys().copied()),
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.graph.len()
+        match &self.graph {
+            ResolveGraph::Full(graph) => graph.len(),
+            ResolveGraph::Locked { nodes, .. } => nodes.len(),
+        }
     }
 
     pub fn deps(&self, pkg: PackageId) -> impl Iterator<Item = (PackageId, &HashSet<Dependency>)> {
@@ -341,7 +421,18 @@ unable to verify that `{0}` is the same as when the lockfile was generated
         &self,
         pkg: PackageId,
     ) -> impl Iterator<Item = (PackageId, &HashSet<Dependency>)> {
-        self.graph.edges(&pkg).map(|(id, deps)| (*id, deps))
+        match &self.graph {
+            ResolveGraph::Full(graph) => {
+                itertools::Either::Left(graph.edges(&pkg).map(|(id, deps)| (*id, deps)))
+            }
+            ResolveGraph::Locked { nodes, empty, .. } => itertools::Either::Right(
+                nodes
+                    .get(&pkg)
+                    .into_iter()
+                    .flatten()
+                    .map(move |&id| (id, empty)),
+            ),
+        }
     }
 
     // Only edges that are transitive, filtering out edges between a crate and its dev-dependency
@@ -350,10 +441,10 @@ unable to verify that `{0}` is the same as when the lockfile was generated
         &self,
         pkg: PackageId,
     ) -> impl Iterator<Item = (PackageId, &Dependency)> {
-        self.graph.edges(&pkg).filter_map(|(id, deps)| {
+        self.deps_not_replaced(pkg).filter_map(|(id, deps)| {
             deps.iter()
                 .find(|d| d.is_transitive())
-                .map(|transitive_dep| (*id, transitive_dep))
+                .map(|transitive_dep| (id, transitive_dep))
         })
     }
 
@@ -448,11 +539,11 @@ unable to verify that `{0}` is the same as when the lockfile was generated
         // that's where the dependency originates from, and we only replace
         // targets of dependencies not the originator.
         if let Some(replace) = self.reverse_replacements.get(&to) {
-            if let Some(deps) = self.graph.edge(&from, replace) {
+            if let Some(deps) = self.graph.expanded().edge(&from, replace) {
                 return deps;
             }
         }
-        match self.graph.edge(&from, &to) {
+        match self.graph.expanded().edge(&from, &to) {
             Some(ret) => ret,
             None => panic!("no Dependency listed for `{}` => `{}`", from, to),
         }
@@ -494,11 +585,59 @@ impl PartialEq for Resolve {
 
 impl fmt::Debug for Resolve {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(fmt, "graph: {:?}", self.graph)?;
+        writeln!(fmt, "graph: {:?}", self.graph.expanded())?;
         writeln!(fmt, "\nfeatures: {{")?;
         for (pkg, features) in &self.features {
             writeln!(fmt, "  {}: {:?}", pkg, features)?;
         }
         write!(fmt, "}}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::SourceId;
+
+    #[test]
+    fn lockfile_edges_match_annotated_graph_with_empty_labels() {
+        let source = SourceId::from_url("registry+https://example.org/registry").unwrap();
+        let [a, b, c, d] =
+            ["a", "b", "c", "d"].map(|name| PackageId::try_new(name, "1.0.0", source).unwrap());
+        let nodes = BTreeMap::from([(c, vec![]), (b, vec![c]), (a, vec![c, b, c])]);
+        let mut full = Graph::new();
+        for (&parent, children) in &nodes {
+            full.add(parent);
+            for &child in children {
+                full.link(parent, child);
+            }
+        }
+        let locked = Resolve::from_lockfile(
+            nodes,
+            HashMap::default(),
+            HashMap::default(),
+            Default::default(),
+            Vec::new(),
+            ResolveVersion::V4,
+        );
+        let full = Resolve::new(
+            full,
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            Default::default(),
+            Vec::new(),
+            ResolveVersion::V4,
+            HashMap::default(),
+        );
+        assert_eq!(locked.len(), full.len());
+        assert!(locked.iter().eq(full.iter()));
+        for id in [a, b, c, d] {
+            assert_eq!(locked.contains(&id), full.contains(&id));
+            assert!(locked.deps(id).eq(full.deps(id)));
+        }
+        assert!(!locked.is_public_dep(a, b));
+        assert_eq!(locked.sort(), full.sort());
+        assert_eq!(locked, full);
     }
 }
