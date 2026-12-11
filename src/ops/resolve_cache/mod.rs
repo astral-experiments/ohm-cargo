@@ -106,7 +106,7 @@ fn workspace_resolve_fingerprint(
     lockfile_contents: &str,
 ) -> CargoResult<u64> {
     let mut hasher = StableHasher::new();
-    2u32.hash(&mut hasher); // Invalidate stamps that could depend on mutable local sources.
+    3u32.hash(&mut hasher); // Manifest paths are ordered and hashed by their exact OS spelling.
     env!("CARGO_PKG_VERSION").hash(&mut hasher);
     option_env!("CARGO_COMMIT_HASH").hash(&mut hasher);
     rustc.version.hash(&mut hasher);
@@ -117,28 +117,33 @@ fn workspace_resolve_fingerprint(
     format!("{:?}", workspace.resolve_feature_unification()).hash(&mut hasher);
     format!("{:?}", workspace.resolve_publish_time()).hash(&mut hasher);
 
+    // Repeated Path comparisons walk the common workspace prefix component
+    // by component. Use raw OS strings for the stamp instead. Alternate
+    // spellings of the same path may add an input, never remove one.
     let mut manifests = BTreeSet::new();
-    manifests.insert(workspace.root_manifest().to_path_buf());
+    manifests.insert(workspace.root_manifest().as_os_str().to_owned());
     manifests.extend(
         workspace
             .members()
-            .map(|package| package.manifest_path().to_path_buf()),
+            .map(|package| package.manifest_path().as_os_str().to_owned()),
     );
     let packages = previous
         .iter()
         .chain(previous.unused_patches().iter().copied());
     manifests.extend(packages.filter_map(|package_id| {
         let path = package_id.source_id().local_path()?;
-        Some(if path.is_file() {
+        let manifest = if path.is_file() {
             path
         } else {
             path.join("Cargo.toml")
-        })
+        };
+        Some(manifest.into_os_string())
     }));
 
     manifests.len().hash(&mut hasher);
     for manifest in manifests {
         manifest.hash(&mut hasher);
+        let manifest = PathBuf::from(manifest);
 
         if manifest == workspace.root_manifest() {
             let Some(contents) = workspace.root_maybe().contents() else {
@@ -147,14 +152,23 @@ fn workspace_resolve_fingerprint(
                     manifest.display()
                 );
             };
-            let inputs = workspace
-                .root_maybe()
-                .document()
-                .map(|document| {
-                    let contents = before_trailing_profiles(contents, document).unwrap_or(contents);
-                    before_trailing_workspace_lints(contents, document).unwrap_or(contents)
-                })
-                .unwrap_or(contents);
+            let parse = || {
+                let document = workspace.root_maybe().document()?;
+                let inputs = before_trailing_profiles(contents, document).unwrap_or(contents);
+                Some(before_trailing_workspace_lints(inputs, document).unwrap_or(inputs))
+            };
+            #[cfg(unix)]
+            let inputs = if let Some(source) = workspace.root_maybe().document_source() {
+                crate::workspace::parser::registry_cache::root_resolution_inputs(
+                    workspace.gctx(),
+                    source,
+                    parse,
+                )
+            } else {
+                parse().unwrap_or(contents)
+            };
+            #[cfg(not(unix))]
+            let inputs = parse().unwrap_or(contents);
             inputs.as_bytes().hash(&mut hasher);
         } else {
             let package = workspace.load(&manifest)?;

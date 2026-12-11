@@ -96,34 +96,45 @@ pub(crate) fn lint_package(
     let emitted_source = LINT.emitted_source(lint_level, source);
     let manifest_path = workspace_rel_path(ws, manifest_path);
 
-    let mut primary =
-        Group::with_title(level.primary_title("missing `[lints]` to inherit `[workspace.lints]`"));
-    primary = primary.element(Origin::path(&manifest_path));
-    primary = primary.element(Level::NOTE.message(emitted_source));
-    let mut report = vec![primary];
-    if let Some(contents) = contents {
-        let span = contents.len()..contents.len();
-        let mut help =
-            Group::with_title(Level::HELP.secondary_title("to inherit `workspace.lints, add:"));
-        help = help.element(
-            Snippet::source(contents)
-                .path(&manifest_path)
-                .patch(Patch::new(span.clone(), "\n[lints]\nworkspace = true")),
-        );
-        report.push(help);
-        let mut help = Group::with_title(
-            Level::HELP.secondary_title("to clarify your intent to not inherit, add:"),
-        );
-        help = help.element(
-            Snippet::source(contents)
-                .path(&manifest_path)
-                .patch(Patch::new(span, "\n[lints]")),
-        );
-        report.push(help);
-    }
+    pkg_stats.manifest_lint(
+        gctx,
+        lint_level,
+        contents,
+        &[
+            "missing-lints-inheritance-v1",
+            &manifest_path,
+            &emitted_source,
+        ],
+        || {
+            let mut primary = Group::with_title(
+                level.primary_title("missing `[lints]` to inherit `[workspace.lints]`"),
+            );
+            primary = primary.element(Origin::path(&manifest_path));
+            primary = primary.element(Level::NOTE.message(emitted_source.as_str()));
+            let mut report = vec![primary];
+            if let Some(contents) = contents {
+                let span = contents.len()..contents.len();
+                let mut help = Group::with_title(
+                    Level::HELP.secondary_title("to inherit `workspace.lints, add:"),
+                );
+                help = help.element(
+                    Snippet::source(contents)
+                        .path(&manifest_path)
+                        .patch(Patch::new(span.clone(), "\n[lints]\nworkspace = true")),
+                );
+                report.push(help);
+                let mut help = Group::with_title(
+                    Level::HELP.secondary_title("to clarify your intent to not inherit, add:"),
+                );
+                help = help.element(
+                    Snippet::source(contents)
+                        .path(&manifest_path)
+                        .patch(Patch::new(span, "\n[lints]")),
+                );
+                report.push(help);
+            }
 
-    pkg_stats.record_lint(lint_level);
-    gctx.shell().print_report(&report, lint_level.force())?;
-
-    Ok(())
+            report
+        },
+    )
 }

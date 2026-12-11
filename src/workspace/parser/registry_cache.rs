@@ -62,6 +62,68 @@ fn trusted_ancestors(dir: &Path) -> bool {
     })
 }
 
+/// Cache the end of the resolution-relevant prefix of a workspace root
+/// manifest. The caller derives it from the TOML parser's spans. Keep these
+/// records separate from manifest JSON while sharing the same bounded slots,
+/// permissions, integrity checks, and atomic writes.
+pub(crate) fn root_resolution_inputs<'s>(
+    gctx: &GlobalContext,
+    contents: &'s str,
+    parse: impl FnOnce() -> Option<&'s str>,
+) -> &'s str {
+    let Some(entry) = Entry::for_resolution(gctx, contents) else {
+        return parse().unwrap_or(contents);
+    };
+    if let Some(prefix) = entry.read_payload(|payload| {
+        let end = u32::from_le_bytes(payload.try_into().ok()?);
+        contents.get(..end as usize)
+    }) {
+        return prefix;
+    }
+    let Some(prefix) = parse() else {
+        return contents;
+    };
+    // Entry::for_resolution bounds the source length to MAX_SOURCE.
+    let _ = entry.write_payload(&(prefix.len() as u32).to_le_bytes());
+    prefix
+}
+
+/// Reuse the styled report only after the caller has evaluated the lint.
+/// Include the diagnostic's version, displayed path, normalized inputs and
+/// renderer settings. Frame fields so that concatenations cannot alias.
+pub(crate) fn manifest_report(
+    gctx: &GlobalContext,
+    contents: &str,
+    fields: &[&str],
+    width: usize,
+    unicode: bool,
+    render: impl FnOnce() -> String,
+) -> String {
+    if !gctx.cli_unstable().ohm_defaults() || contents.len() > MAX_SOURCE {
+        return render();
+    }
+    let Some(directory) = gctx.registry_manifest_cache() else {
+        return render();
+    };
+    let domain = blake3::keyed_hash(PARSER.as_bytes(), b"manifest-report-v1");
+    let mut key = blake3::Hasher::new_keyed(domain.as_bytes());
+    key.update(&(width as u64).to_le_bytes());
+    key.update(&[u8::from(unicode)]);
+    for field in fields.iter().copied().chain([contents]) {
+        key.update(&(field.len() as u64).to_le_bytes());
+        key.update(field.as_bytes());
+    }
+    let entry = Entry::with_key(directory, key.finalize());
+    if let Some(report) =
+        entry.read_payload(|bytes| std::str::from_utf8(bytes).ok().map(str::to_owned))
+    {
+        return report;
+    }
+    let report = render();
+    let _ = entry.write_payload(report.as_bytes());
+    report
+}
+
 pub(super) struct Entry<'a> {
     directory: &'a Path,
     path: PathBuf,
@@ -79,7 +141,24 @@ impl<'a> Entry<'a> {
     }
 
     fn at(directory: &'a Path, contents: &str) -> Self {
-        let key = blake3::keyed_hash(PARSER.as_bytes(), contents.as_bytes());
+        Self::with_key(
+            directory,
+            blake3::keyed_hash(PARSER.as_bytes(), contents.as_bytes()),
+        )
+    }
+
+    fn for_resolution(gctx: &'a GlobalContext, contents: &str) -> Option<Self> {
+        if !gctx.cli_unstable().ohm_defaults() || contents.len() > MAX_SOURCE {
+            return None;
+        }
+        let directory = gctx.registry_manifest_cache()?;
+        // Bump this tag if the rules for omitting trailing tables change.
+        let domain = blake3::keyed_hash(PARSER.as_bytes(), b"workspace-resolution-prefix-v1");
+        let key = blake3::keyed_hash(domain.as_bytes(), contents.as_bytes());
+        Some(Self::with_key(directory, key))
+    }
+
+    fn with_key(directory: &'a Path, key: blake3::Hash) -> Self {
         // Both choices use the same 4,096 slots, bounding committed records to 256 MiB.
         let slot = u16::from_be_bytes([key.as_bytes()[0], key.as_bytes()[1]]) >> 4;
         let alternate = u16::from_be_bytes([key.as_bytes()[1], key.as_bytes()[2]]) & 0x0fff;
@@ -93,13 +172,22 @@ impl<'a> Entry<'a> {
     }
 
     pub(super) fn read(&self) -> Option<TomlManifest> {
+        self.read_payload(|payload| {
+            let (mut manifest, unused_keys): (TomlManifest, BTreeSet<String>) =
+                serde_json::from_slice(payload).ok()?;
+            manifest._unused_keys = unused_keys;
+            Some(manifest)
+        })
+    }
+
+    fn read_payload<T>(&self, decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
         self.store_in_alternate.set(Some(false));
         let mut bytes = Self::read_bytes(&self.path)?;
         if self.path != self.alternate && self.collides(&bytes) {
             self.store_in_alternate.set(Some(true));
             bytes = Self::read_bytes(&self.alternate)?;
         }
-        self.decode(&bytes)
+        decode(self.verified_payload(&bytes)?)
     }
 
     fn read_bytes(path: &Path) -> Option<Vec<u8>> {
@@ -127,7 +215,7 @@ impl<'a> Entry<'a> {
             .is_some_and(|key| key != self.key.as_bytes())
     }
 
-    fn decode(&self, bytes: &[u8]) -> Option<TomlManifest> {
+    fn verified_payload<'b>(&self, bytes: &'b [u8]) -> Option<&'b [u8]> {
         let body = bytes
             .strip_prefix(MAGIC)?
             .strip_prefix(self.key.as_bytes().as_slice())?;
@@ -135,10 +223,7 @@ impl<'a> Entry<'a> {
         if digest != blake3::keyed_hash(self.key.as_bytes(), payload).as_bytes() {
             return None;
         }
-        let (mut manifest, unused_keys): (TomlManifest, BTreeSet<String>) =
-            serde_json::from_slice(payload).ok()?;
-        manifest._unused_keys = unused_keys;
-        Some(manifest)
+        Some(payload)
     }
 
     pub(super) fn store(
@@ -159,6 +244,10 @@ impl<'a> Entry<'a> {
             return None;
         }
         let payload = serde_json::to_vec(&(&value, unused_keys)).ok()?;
+        self.write_payload(&payload)
+    }
+
+    fn write_payload(&self, payload: &[u8]) -> Option<()> {
         if MAGIC.len() + 64 + payload.len() > MAX_ENTRY {
             return None;
         }
@@ -186,9 +275,9 @@ impl<'a> Entry<'a> {
         temporary.write_all(MAGIC).ok()?;
         temporary.write_all(self.key.as_bytes()).ok()?;
         temporary
-            .write_all(blake3::keyed_hash(self.key.as_bytes(), &payload).as_bytes())
+            .write_all(blake3::keyed_hash(self.key.as_bytes(), payload).as_bytes())
             .ok()?;
-        temporary.write_all(&payload).ok()?;
+        temporary.write_all(payload).ok()?;
         temporary.persist(path).ok()?;
         Some(())
     }
@@ -545,6 +634,89 @@ path = "src/lib.rs"
         .unwrap();
         assert!(gctx.registry_manifest_cache().is_some());
         gctx
+    }
+
+    #[test]
+    fn manifest_reports_require_identical_source_fields_and_renderer() {
+        let home = private_home();
+        let gctx = registry_context(home.path());
+        let fields = ["lint-v1", "a", "bc", "warn"];
+        let read = |source: &str, args: &[&str], width, unicode| {
+            manifest_report(&gctx, source, args, width, unicode, || "miss".to_owned())
+        };
+        let original = "\x1b[33mwarning\x1b[0m: π";
+        let _ = manifest_report(&gctx, SOURCE, &fields, 80, false, || original.to_owned());
+        assert_eq!(read(SOURCE, &fields, 80, false), original);
+        assert_eq!(read(SOURCE, &fields, 100, false), "miss");
+        assert_eq!(read(SOURCE, &fields, 80, true), "miss");
+        assert_eq!(read(&format!("\n{SOURCE}"), &fields, 80, false), "miss");
+        for changed in [
+            ["lint-v2", "a", "bc", "warn"],
+            ["lint-v1", "ab", "c", "warn"],
+            ["lint-v1", "a", "bc", "deny"],
+        ] {
+            assert_eq!(read(SOURCE, &changed, 80, false), "miss");
+        }
+        // A report is neither a parsed manifest nor a workspace prefix.
+        assert!(Entry::new(&gctx, SOURCE).unwrap().read().is_none());
+        assert!(
+            Entry::for_resolution(&gctx, SOURCE)
+                .unwrap()
+                .read_payload(|_| Some(()))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn damaged_report_is_regenerated() {
+        let home = private_home();
+        let gctx = registry_context(home.path());
+        let report =
+            |text: &str| manifest_report(&gctx, SOURCE, &["lint"], 80, false, || text.to_owned());
+        assert_eq!(report("initial"), "initial");
+        let directory = gctx.registry_manifest_cache().unwrap();
+        let path = fs::read_dir(directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(path, bytes).unwrap();
+        assert_eq!(report("repaired"), "repaired");
+        assert_eq!(report("unexpected miss"), "repaired");
+    }
+
+    #[test]
+    fn resolution_prefix_uses_the_exact_source_and_rejects_invalid_offsets() {
+        let home = private_home();
+        let gctx = registry_context(home.path());
+        let prefix = "# π\n[workspace]\n";
+        let source = format!("{prefix}[profile.dev]\nopt-level = 0\n");
+        let entry = Entry::for_resolution(&gctx, &source).unwrap();
+        assert_ne!(entry.key, Entry::new(&gctx, &source).unwrap().key);
+        assert_eq!(
+            root_resolution_inputs(&gctx, &source, || Some(prefix)),
+            prefix
+        );
+        assert_eq!(
+            root_resolution_inputs(&gctx, &source, || panic!("expected hit")),
+            prefix
+        );
+        let changed = format!("{source}[patch.crates-io]\n");
+        assert_eq!(
+            root_resolution_inputs(&gctx, &changed, || Some(&changed)),
+            changed
+        );
+        // Valid digest but a split inside π, past EOF, or a truncated offset.
+        for payload in [&3u32.to_le_bytes()[..], &u32::MAX.to_le_bytes(), &[0]] {
+            entry.write_payload(payload).unwrap();
+            assert_eq!(
+                root_resolution_inputs(&gctx, &source, || Some(prefix)),
+                prefix
+            );
+        }
     }
 
     #[test]
