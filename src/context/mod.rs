@@ -246,6 +246,8 @@ pub struct GlobalContext {
     easy: OnceLock<Mutex<Easy>>,
     /// Cache of the `SourceId` for crates.io
     crates_io_source_id: OnceLock<SourceId>,
+    /// Normalized dependency paths, keyed by exact OS spelling.
+    path_source_ids: Mutex<HashMap<OsString, SourceId>>,
     /// If false, don't cache `rustc --version --verbose` invocations
     cache_rustc_info: bool,
     /// Monotonic start of this cargo invocation for reporting time elapsed.
@@ -391,6 +393,7 @@ impl GlobalContext {
             unstable_flags_cli: None,
             easy: Default::default(),
             crates_io_source_id: Default::default(),
+            path_source_ids: Default::default(),
             cache_rustc_info,
             invocation_instant: Instant::now(),
             invocation_time,
@@ -2257,6 +2260,18 @@ impl GlobalContext {
         Ok(*source_id)
     }
 
+    /// Reuse the file URL when many workspace members depend on the same
+    /// path. Interning a SourceId by URL alone still needs to encode the path.
+    pub(crate) fn path_source_id(&self, path: PathBuf) -> CargoResult<SourceId> {
+        let mut ids = self.path_source_ids.lock().unwrap();
+        if let Some(&id) = ids.get(path.as_os_str()) {
+            return Ok(id);
+        }
+        let id = SourceId::for_path(&path)?;
+        ids.insert(path.into_os_string(), id);
+        Ok(id)
+    }
+
     pub fn invocation_instant(&self) -> Instant {
         self.invocation_instant
     }
@@ -2761,6 +2776,18 @@ mod tests {
     use super::GlobalContext;
     use super::Shell;
     use super::disables_multiplexing_for_bad_curl;
+
+    #[test]
+    fn dependency_path_cache_preserves_url_spelling() {
+        let gctx = GlobalContext::new(Shell::new(), "".into(), "".into());
+        let root = std::env::current_dir().unwrap();
+        for name in ["dep name", "dep%20name", "dep#name", "dep name"] {
+            let path = root.join(name);
+            let expected = super::SourceId::for_path(&path).unwrap();
+            assert_eq!(gctx.path_source_id(path).unwrap().url(), expected.url());
+        }
+        assert!(gctx.path_source_id("relative".into()).is_err());
+    }
 
     #[test]
     fn disables_multiplexing() {

@@ -755,16 +755,23 @@ fn register_previous_locks(
     keep: Keep<'_>,
     dev_deps: bool,
 ) {
-    let path_pkg = |id: SourceId| {
+    // A workspace member can occur on many incoming edges. The workspace
+    // already memoizes successful loads by manifest path. Remember them by
+    // interned URL too, to skip decoding the file URL on each visit. Canonical
+    // SourceId equality alone need not imply identical filesystem paths.
+    let mut loaded: HashMap<_, crate::workspace::Package> = HashMap::default();
+    let mut path_pkg = |id: SourceId| {
         if !id.is_path() {
             return None;
         }
-        if let Ok(path) = id.url().to_file_path() {
-            if let Ok(pkg) = ws.load(&path.join("Cargo.toml")) {
-                return Some(pkg);
-            }
+        let key = std::ptr::from_ref(id.url());
+        if let Some(pkg) = loaded.get(&key) {
+            return Some(pkg.clone());
         }
-        None
+        let path = id.url().to_file_path().ok()?;
+        let pkg = ws.load(&path.join("Cargo.toml")).ok()?;
+        loaded.insert(key, pkg.clone());
+        Some(pkg)
     };
 
     // Ok so we've been passed in a `keep` function which basically says "if I
