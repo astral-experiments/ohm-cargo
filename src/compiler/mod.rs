@@ -2231,6 +2231,18 @@ fn rustc(
             .as_ref()
             .is_some_and(|fingerprint| fingerprint.is_early_cutoff_candidate());
 
+    let script_consumer = if consumes_native_inputs {
+        fingerprint::ScriptConsumer::Native
+    } else if can_skip_compilation
+        && matches!(mode, CompileMode::Check { test: false })
+        && unit.target.is_bin()
+        && build_runner.is_terminal_check_unit(unit)
+    {
+        fingerprint::ScriptConsumer::TerminalCheck
+    } else {
+        fingerprint::ScriptConsumer::Other
+    };
+
     let clippy_driver_checksum = build_runner
         .clippy_driver_checksum
         .as_ref()
@@ -2340,6 +2352,31 @@ fn rustc(
                 )
             })
         });
+        let essential_outputs = || outputs.iter().filter(|o| o.flavor != FileFlavor::DebugInfo);
+        let all_outputs_exist = || {
+            if essential_outputs().next().is_none() {
+                check_dep_info.as_ref().is_some_and(|path| path.is_file())
+            } else {
+                essential_outputs().all(|o| o.path.exists())
+            }
+        };
+        let advance_outputs = |fp: &fingerprint::Fingerprint| {
+            // Touch output files to update their mtimes so future builds
+            // don't see them as stale compared to rebuilt dependencies.
+            let now = filetime::FileTime::now();
+            for output in essential_outputs() {
+                if fingerprint::can_preserve_skipped_output(fp, &output.path) {
+                    continue;
+                }
+                if let Err(e) = filetime::set_file_mtime(&output.path, now) {
+                    tracing::debug!(
+                        "early cutoff: failed to touch output {:?}: {}",
+                        output.path,
+                        e
+                    );
+                }
+            }
+        };
         if let Some(ref fp) = fingerprint
             && can_reuse_inputs
         {
@@ -2359,16 +2396,7 @@ fn rustc(
                 && fingerprint::can_skip_due_to_early_cutoff(fp)
                 && *compiler_inputs_are_fresh
             {
-                let essential_outputs = outputs
-                    .iter()
-                    .filter(|output| output.flavor != FileFlavor::DebugInfo)
-                    .collect::<Vec<_>>();
-                let all_outputs_exist = if essential_outputs.is_empty() {
-                    check_dep_info.as_ref().is_some_and(|path| path.is_file())
-                } else {
-                    essential_outputs.iter().all(|o| o.path.exists())
-                };
-                if all_outputs_exist {
+                if all_outputs_exist() {
                     replay_output_cache_inner(
                         state,
                         package_id,
@@ -2378,21 +2406,7 @@ fn rustc(
                         &mut cached_output_options,
                     )?;
 
-                    // Touch output files to update their mtimes so future builds
-                    // don't see them as stale compared to rebuilt dependencies.
-                    let now = filetime::FileTime::now();
-                    for output in &essential_outputs {
-                        if fingerprint::can_preserve_skipped_output(fp, &output.path) {
-                            continue;
-                        }
-                        if let Err(e) = filetime::set_file_mtime(&output.path, now) {
-                            tracing::debug!(
-                                "early cutoff: failed to touch output {:?}: {}",
-                                output.path,
-                                e
-                            );
-                        }
-                    }
+                    advance_outputs(fp);
                     tracing::info!(
                         "early cutoff: skipping compilation of {} (all deps unchanged)",
                         unit_name
@@ -2450,11 +2464,8 @@ fn rustc(
         let mut previous_debug_objects = None;
         if use_cached_relink {
             tracing::info!("relink-only: reusing cached codegen for {unit_name}");
-        } else {
-            if let Some(cache) = &relink_cache {
-                previous_debug_objects = cache.begin_rebuild(&rustc)?;
-            }
-            output_options.prepare_for_compiler();
+        } else if let Some(cache) = &relink_cache {
+            previous_debug_objects = cache.begin_rebuild(&rustc)?;
         }
 
         // Artifacts are in a different location than typical units,
@@ -2546,8 +2557,9 @@ fn rustc(
                 namespace,
                 &rustc_dep_info_loc,
                 &rustc,
-                consumes_native_inputs,
+                script_consumer,
             )
+            && all_outputs_exist()
         {
             replay_output_cache_inner(
                 state,
@@ -2560,9 +2572,20 @@ fn rustc(
             tracing::info!(
                 "worktree seed: reusing {unit_name} after unchanged build script results"
             );
-            fingerprint.mark_worktree_reused();
+            if script_consumer == fingerprint::ScriptConsumer::TerminalCheck {
+                advance_outputs(fingerprint);
+                fingerprint.set_build_state(BuildState::SkippedEarlyCutoff);
+            } else {
+                fingerprint.mark_worktree_reused();
+            }
             state.skipped_early_cutoff();
             return Ok(());
+        }
+
+        // Script reuse above needs the previous messages and unused-extern
+        // receipt. Only discard them once we know rustc has to run.
+        if !use_cached_relink {
+            output_options.prepare_for_compiler();
         }
 
         if let Some((_, provenance)) = &mut message_provenance {
