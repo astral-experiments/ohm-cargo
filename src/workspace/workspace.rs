@@ -218,7 +218,7 @@ pub struct WorkspaceRootConfig {
     root_dir: PathBuf,
     members: Option<Vec<String>>,
     default_members: Option<Vec<String>>,
-    exclude: Vec<String>,
+    exclude: Vec<PathBuf>,
     inheritable_fields: InheritableFields,
     custom_metadata: Option<toml::Value>,
 }
@@ -2206,7 +2206,7 @@ impl WorkspaceRootConfig {
             root_dir: root_dir.to_path_buf(),
             members: members.clone(),
             default_members: default_members.clone(),
-            exclude: exclude.clone().unwrap_or_default(),
+            exclude: exclude.iter().flatten().map(|p| root_dir.join(p)).collect(),
             inheritable_fields: inheritable.clone().unwrap_or_default(),
             custom_metadata: custom_metadata.clone(),
         }
@@ -2214,7 +2214,8 @@ impl WorkspaceRootConfig {
     /// Checks whether the path is excluded. Explicit members take precedence.
     fn is_excluded(&self, manifest_path: &Path) -> bool {
         let matches_path = |path: &String| manifest_path.starts_with(self.root_dir.join(path));
-        self.exclude.iter().any(matches_path) && !self.members.iter().flatten().any(matches_path)
+        self.exclude.iter().any(|p| manifest_path.starts_with(p))
+            && !self.members.iter().flatten().any(matches_path)
     }
 
     /// Checks if the path is explicitly listed as a workspace member.
@@ -2320,6 +2321,37 @@ pub fn resolve_relative_path(
     new_root: &Path,
     rel_path: &str,
 ) -> CargoResult<String> {
+    // If the member is directly below the dependency's parent, the
+    // shared absolute prefix never needs to be copied or normalized.
+    // Check component boundaries on raw bytes before dropping the prefix.
+    #[cfg(all(unix, not(target_os = "cygwin")))]
+    if old_root.is_absolute()
+        && paths::is_simple_absolute_path(new_root)
+        && let Some(tail) = new_root
+            .as_os_str()
+            .as_encoded_bytes()
+            .strip_prefix(old_root.as_os_str().as_encoded_bytes())
+            .and_then(|s| s.strip_prefix(b"/"))
+        && let Ok(tail) = std::str::from_utf8(tail)
+        && let Some((parent, member)) = tail.rsplit_once('/')
+    {
+        if rel_path == parent {
+            return Ok("..".to_owned());
+        }
+        if let Some(name) = rel_path
+            .strip_prefix(parent)
+            .and_then(|s| s.strip_prefix('/'))
+            && !matches!(name, "" | "." | "..")
+            && name != member
+            && !name.contains('/')
+        {
+            let mut result = String::with_capacity(3 + name.len());
+            result.push_str("../");
+            result.push_str(name);
+            return Ok(result);
+        }
+    }
+
     let joined_path = normalize_path(&old_root.join(rel_path));
     // Workspace members often inherit paths to sibling crates. The destination
     // is normalized, so an exact parent match leaves just two normal components
@@ -2406,10 +2438,20 @@ mod relative_path_tests {
             "crates/a b",
             "crates/π",
             "other/one",
+            "crates/./one",
+            "crates//one",
+            "nested/crates/one",
             "crates/one/",
         ] {
             let member = root.join(member);
             for path in [
+                "crates",
+                "crates/",
+                "crates/.",
+                "crates/..",
+                "crates//two",
+                "crates-extra/two",
+                "crates/.hidden",
                 "crates/two",
                 "crates/one",
                 "crates/π",
@@ -2513,6 +2555,18 @@ fn find_workspace_root_with_loader(
     // Check if there are any workspace roots that have already been found that would work
     {
         let roots = gctx.ws_roots();
+        // With one cached root, try exact OS spelling before hashing each
+        // ancestor. Leave aliases and nested workspaces to the general walk.
+        if roots.len() == 1
+            && let Some((root, config)) = roots.iter().next()
+            && manifest_path
+                .ancestors()
+                .skip(1)
+                .any(|path| path.as_os_str() == root.as_os_str())
+            && !config.is_excluded(manifest_path)
+        {
+            return Ok(Some(root.join("Cargo.toml")));
+        }
         // Iterate through the manifests parent directories until we find a workspace
         // root. Note we skip the first item since that is just the path itself
         for current in manifest_path.ancestors().skip(1) {

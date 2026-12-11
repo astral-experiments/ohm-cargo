@@ -75,6 +75,23 @@ pub fn dylib_path() -> Vec<PathBuf> {
     }
 }
 
+/// A non-root absolute path with single separators, no trailing separator
+/// and no components starting with a dot. Hidden files conservatively miss
+/// this fast path, even though they may already be normalized.
+#[cfg(all(unix, not(target_os = "cygwin")))]
+#[inline]
+pub fn is_simple_absolute_path(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    // Scan adjacent bytes together so LLVM can vectorize long prefixes.
+    bytes.starts_with(b"/")
+        && !bytes.ends_with(b"/")
+        && bytes.array_windows::<2>().fold(true, |ok, &[a, b]| {
+            ok & ((a != b'/') | !matches!(b, b'.' | b'/'))
+        })
+}
+
 /// Normalize a path, removing things like `.` and `..`.
 ///
 /// CAUTION: This does not resolve symlinks (unlike
@@ -92,6 +109,27 @@ pub fn normalize_path(path: &Path) -> PathBuf {
         use std::os::unix::ffi::OsStrExt;
 
         let bytes = path.as_os_str().as_bytes();
+        // Workspace dependencies often arrive as /.../member/../sibling.
+        // Copy only the final path, without pushing then popping "member".
+        if bytes.starts_with(b"/") {
+            if let Some(slash) = bytes.iter().rposition(|&b| b == b'/')
+                && let Some(base) = bytes[..slash].strip_suffix(b"/..")
+                && !matches!(&bytes[slash + 1..], b"" | b"." | b"..")
+                && is_simple_absolute_path(Path::new(OsStr::from_bytes(base)))
+                && let Some(end) = base.iter().rposition(|&b| b == b'/')
+            {
+                use std::os::unix::ffi::OsStringExt;
+                let suffix = &bytes[slash..];
+                let mut out = Vec::with_capacity(end + suffix.len());
+                out.extend_from_slice(&base[..end]);
+                out.extend_from_slice(suffix);
+                return PathBuf::from(OsString::from_vec(out));
+            }
+            if is_simple_absolute_path(path) {
+                return path.to_owned();
+            }
+        }
+
         let mut end = usize::from(bytes.starts_with(b"/"));
         let mut start = end;
         for part in bytes[start..].split(|&byte| byte == b'/') {
@@ -1070,6 +1108,16 @@ mod tests {
 
         // Path equality ignores redundant separators and interior dots.
         let cases: &[(&[u8], &[u8])] = &[
+            (b"/one/../two", b"/two"),
+            (b"/ws/pkg/../sibling", b"/ws/sibling"),
+            (b"/ws/pkg/../\xff", b"/ws/\xff"),
+            (b"/ws/../pkg/../sibling", b"/sibling"),
+            (b"/ws/./pkg/../sibling", b"/ws/sibling"),
+            (b"/ws/pkg/../.", b"/ws"),
+            (b"/ws/pkg/../..", b"/"),
+            (b"/ws/pkg/../", b"/ws"),
+            (b"/ws/pkg//../two", b"/ws/two"),
+            (b"/ws/pkg/../two/three", b"/ws/two/three"),
             (b"//foo//bar/", b"/foo/bar"),
             (b"foo/./bar/.", b"foo/bar"),
             (b"./foo//../..", b".."),

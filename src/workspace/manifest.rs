@@ -203,7 +203,7 @@ pub struct Manifest {
     default_run: Option<String>,
     metabuild: Option<Vec<String>>,
     resolve_behavior: Option<ResolveBehavior>,
-    lint_rustflags: Vec<String>,
+    lint_rustflags: Arc<Vec<String>>,
     hints: Option<Hints>,
     embedded: bool,
 }
@@ -638,7 +638,7 @@ impl Manifest {
         default_run: Option<String>,
         metabuild: Option<Vec<String>>,
         resolve_behavior: Option<ResolveBehavior>,
-        lint_rustflags: Vec<String>,
+        lint_rustflags: impl Into<Arc<Vec<String>>>,
         hints: Option<Hints>,
         embedded: bool,
     ) -> Manifest {
@@ -669,7 +669,7 @@ impl Manifest {
             default_run,
             metabuild,
             resolve_behavior,
-            lint_rustflags,
+            lint_rustflags: lint_rustflags.into(),
             hints,
             embedded,
         }

@@ -126,6 +126,109 @@ use serde::ser;
 use std::collections::BTreeMap;
 use tracing::debug;
 
+/// Borrowed fields from an ordinary generated v4 lockfile.
+pub(crate) struct GeneratedV4<'a> {
+    pub(crate) packages: Vec<GeneratedPackage<'a>>,
+    pub(crate) edges: Vec<&'a str>,
+}
+
+pub(crate) struct GeneratedPackage<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) version: &'a str,
+    pub(crate) source: Option<&'a str>,
+    pub(crate) checksum: Option<&'a str>,
+    pub(crate) dependencies: Option<std::ops::Range<usize>>,
+}
+
+impl GeneratedV4<'_> {
+    /// Use only the path packages already known by the workspace. Reading
+    /// patches or external manifests speculatively could emit diagnostics
+    /// twice if decoding falls back to `into_resolve`.
+    pub(crate) fn resolve(&self, ws: &Workspace<'_>) -> Option<Resolve> {
+        if !crate::ops::resolve::has_only_member_paths(ws) {
+            return None;
+        }
+        let mut paths = HashMap::default();
+        for p in ws.members() {
+            let id = p.package_id();
+            if !id.source_id().is_path()
+                || paths.insert(id.name().as_str(), id.source_id()).is_some()
+            {
+                return None;
+            }
+        }
+        self.try_resolve(&paths)
+    }
+
+    /// Resolve the common case where each edge is an unambiguous name
+    /// or name/version pair. Leave other cases to `into_resolve`.
+    pub(crate) fn try_resolve(&self, paths: &HashMap<&str, SourceId>) -> Option<Resolve> {
+        let count = self.packages.len();
+        let mut checksums = HashMap::with_capacity_and_hasher(count, Default::default());
+        let mut unique = HashMap::with_capacity_and_hasher(count, Default::default());
+        let mut versioned = HashMap::default();
+        let mut ids = Vec::with_capacity(count);
+        let mut last_source = None;
+        let mut previous = None;
+        for group in self.packages.chunk_by(|a, b| a.name == b.name) {
+            // Names containing spaces could alias an encoded dependency.
+            let name = group[0].name;
+            if name.contains(' ') || previous.is_some_and(|prev| prev >= name) {
+                return None;
+            }
+            previous = Some(name);
+            for pkg in group {
+                let source = if let Some(raw) = pkg.source {
+                    match last_source {
+                        Some((prev, id)) if prev == raw => id,
+                        _ => {
+                            TomlLockfileSourceId::new(raw.to_owned()).ok()?;
+                            let id = SourceId::from_url(raw).ok()?;
+                            last_source = Some((raw, id));
+                            id
+                        }
+                    }
+                } else {
+                    *paths.get(name)?
+                };
+                let id = PackageId::try_new(name, pkg.version, source).ok()?;
+                ids.push(id);
+                if let Some(checksum) = pkg.checksum {
+                    checksums.insert(id, Some(checksum.to_owned()));
+                }
+                if group.len() == 1 {
+                    unique.insert(name, id);
+                } else if versioned.insert((name, pkg.version), id).is_some() {
+                    // Multiple sources for one version or duplicate entries.
+                    return None;
+                }
+            }
+        }
+
+        let mut nodes = Vec::with_capacity(count);
+        for (pkg, id) in self.packages.iter().zip(ids) {
+            let edges = &self.edges[pkg.dependencies.clone().unwrap_or_default()];
+            let mut children = Vec::with_capacity(edges.len());
+            for &edge in edges {
+                let child = match unique.get(edge) {
+                    Some(id) => *id,
+                    None => *versioned.get(&edge.split_once(' ')?)?,
+                };
+                children.push(child);
+            }
+            nodes.push((id, children));
+        }
+        Some(Resolve::from_lockfile(
+            nodes.into_iter().collect(),
+            HashMap::default(),
+            checksums,
+            BTreeMap::new(),
+            Vec::new(),
+            ResolveVersion::V4,
+        ))
+    }
+}
+
 /// Convert a `Cargo.lock` to a Resolve.
 ///
 /// Note that this `Resolve` is not "complete". For example, the
