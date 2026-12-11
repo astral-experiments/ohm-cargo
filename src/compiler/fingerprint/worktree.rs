@@ -167,7 +167,14 @@ fn hash_file(hasher: &mut blake3::Hasher, path: &Path) -> CargoResult<()> {
     Ok(())
 }
 
-/// Rechecks the complete inputs after scripts finish, separately from metadata-only cutoff.
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::compiler) enum ScriptConsumer {
+    Native,
+    TerminalCheck,
+    Other,
+}
+
+/// Rechecks the complete inputs after scripts finish.
 pub(in crate::compiler) fn can_reuse_after_scripts(
     fingerprint: &Fingerprint,
     pkg_root: &Path,
@@ -175,12 +182,12 @@ pub(in crate::compiler) fn can_reuse_after_scripts(
     namespace: &Path,
     rustc_dep_info: &Path,
     rustc: &ProcessBuilder,
-    consumes_native_inputs: bool,
+    consumer: ScriptConsumer,
 ) -> bool {
     let Some(expected) = fingerprint.worktree_reuse_hash.lock().unwrap().clone() else {
         return false;
     };
-    if consumes_native_inputs && fingerprint.inherited_native_recheck() {
+    if consumer == ScriptConsumer::Native && fingerprint.inherited_native_recheck() {
         return false;
     }
     if !namespace.join(OHM_WORKTREE_SEED_MARKER).is_file()
@@ -220,8 +227,12 @@ pub(in crate::compiler) fn can_reuse_after_scripts(
             {
                 unchanged_dependency = true;
             }
-            // BuiltUnchanged and ordinary SkippedEarlyCutoff only prove metadata
-            // reuse; a transitive dependency's link artifacts can still change.
+            // A terminal binary check only needs metadata. Let an unchanged
+            // key coexist with a validated script result. The metadata edge
+            // alone is insufficient to authorize worktree reuse.
+            BuildState::BuiltUnchanged
+                if consumer == ScriptConsumer::TerminalCheck && dependency.only_requires_rmeta => {}
+            // A transitive dependency's link artifacts can still change.
             _ => return false,
         }
     }
