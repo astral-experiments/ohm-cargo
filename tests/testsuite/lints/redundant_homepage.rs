@@ -141,7 +141,7 @@ documentation.workspace = true
 repository.workspace = true
 
 [lints.cargo]
-redundant_homepage = "warn"
+redundant_homepage = "deny"
 "#,
         )
         .file("member/src/lib.rs", "")
@@ -163,10 +163,12 @@ homepage = "https://example.org/{field}"
 "#
             ),
         );
+        // Deny the lint so a cache hit must still fail before probing rustc.
         p.cargo("-Zohm-defaults fetch")
             .masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .with_status(101)
             .with_stderr_contains(format!(
-                "[WARNING] `package.homepage` is redundant with `package.{field}`"
+                "[ERROR] `package.homepage` is redundant with `package.{field}`"
             ))
             .run();
     }
