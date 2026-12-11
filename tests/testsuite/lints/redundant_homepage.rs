@@ -125,3 +125,49 @@ redundant_homepage = "warn"
 "#]])
         .run();
 }
+
+#[cargo_test]
+fn inherited_match_changes_without_editing_the_member() {
+    let p = project()
+        .file(
+            "member/Cargo.toml",
+            r#"
+[package]
+name = "member"
+version = "0.1.0"
+edition = "2024"
+homepage.workspace = true
+documentation.workspace = true
+repository.workspace = true
+
+[lints.cargo]
+redundant_homepage = "warn"
+"#,
+        )
+        .file("member/src/lib.rs", "")
+        .build();
+
+    for field in ["documentation", "documentation", "repository"] {
+        p.change_file(
+            "Cargo.toml",
+            &format!(
+                r#"
+[workspace]
+members = ["member"]
+resolver = "3"
+
+[workspace.package]
+documentation = "https://example.org/documentation"
+repository = "https://example.org/repository"
+homepage = "https://example.org/{field}"
+"#
+            ),
+        );
+        p.cargo("-Zohm-defaults fetch")
+            .masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .with_stderr_contains(format!(
+                "[WARNING] `package.homepage` is redundant with `package.{field}`"
+            ))
+            .run();
+    }
+}

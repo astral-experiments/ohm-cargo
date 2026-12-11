@@ -1,5 +1,5 @@
 use crate::util::data_structures::{HashMap, HashSet, IndexSet};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -91,6 +91,10 @@ pub struct Workspace<'gctx> {
     /// faster with a set, partly because running `PartialEq` on a bunch of paths
     /// isn't very fast.
     members: IndexSet<PathBuf>,
+    /// Manifest lints and resolution make repeated passes over the same
+    /// members. Keep their shared package handles in discovery order once
+    /// membership is settled, without hashing every path on every pass.
+    member_packages: OnceCell<Vec<Package>>,
     /// Set of ids of workspace members
     member_ids: HashSet<PackageId>,
 
@@ -303,6 +307,7 @@ impl<'gctx> Workspace<'gctx> {
             nested_shared_cache: false,
             private_build_lease: RefCell::default(),
             members: IndexSet::default(),
+            member_packages: OnceCell::new(),
             member_ids: HashSet::default(),
             default_members: Vec::new(),
             is_ephemeral: false,
@@ -481,6 +486,8 @@ impl<'gctx> Workspace<'gctx> {
     }
 
     pub fn current_opt_mut(&mut self) -> Option<&mut Package> {
+        // Drop the extra Rc handles before exposing mutable packages.
+        self.member_packages.take();
         match *self.packages.get_mut(&self.current_manifest) {
             MaybePackage::Package(ref mut p) => Some(p),
             MaybePackage::Virtual(..) => None,
@@ -823,17 +830,20 @@ impl<'gctx> Workspace<'gctx> {
 
     /// Returns an iterator over all packages in this workspace
     pub fn members(&self) -> impl Iterator<Item = &Package> {
-        let packages = &self.packages;
-        self.members
-            .iter()
-            .filter_map(move |path| match packages.get(path) {
-                MaybePackage::Package(p) => Some(p),
-                _ => None,
+        self.member_packages
+            .get_or_init(|| {
+                self.members
+                    .iter()
+                    .filter_map(|path| self.packages.get(path).as_package().cloned())
+                    .collect()
             })
+            .iter()
     }
 
     /// Returns a mutable iterator over all packages in this workspace
     pub fn members_mut(&mut self) -> impl Iterator<Item = &mut Package> {
+        // Drop the extra Rc handles before exposing mutable packages.
+        self.member_packages.take();
         let packages = &mut self.packages.packages;
         let members: HashSet<_> = self.members.iter().map(|path| path).collect();
 
@@ -861,6 +871,8 @@ impl<'gctx> Workspace<'gctx> {
 
     /// Returns an iterator over default packages in this workspace
     pub fn default_members_mut(&mut self) -> impl Iterator<Item = &mut Package> {
+        // Drop the extra Rc handles before exposing mutable packages.
+        self.member_packages.take();
         let packages = &mut self.packages.packages;
         let members: HashSet<_> = self
             .default_members
@@ -2129,6 +2141,14 @@ impl MaybePackage {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn document_source(&self) -> Option<&str> {
+        match self {
+            Self::Package(p) => p.manifest().document_source(),
+            Self::Virtual(v) => v.document_source(),
+        }
+    }
+
     pub fn document(&self) -> Option<&toml::Spanned<toml::de::DeTable<'static>>> {
         match self {
             MaybePackage::Package(p) => p.manifest().document(),
@@ -2332,6 +2352,45 @@ pub fn resolve_relative_path(
                 )
             })?
             .to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod member_tests {
+    use super::*;
+
+    #[test]
+    fn members_reflect_updates_to_package_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        let manifest = root.join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname='p'\nversion='1.0.0'\nedition='2024'\n",
+        )
+        .unwrap();
+        let gctx = GlobalContext::new(
+            cargo_util_terminal::Shell::new(),
+            root.to_owned(),
+            root.to_owned(),
+        );
+        let mut ws = Workspace::new(&manifest, &gctx).unwrap();
+        let tested = |ws: &Workspace<'_>| ws.members().next().unwrap().targets()[0].tested();
+        assert!(tested(&ws));
+        ws.current_mut().unwrap().manifest_mut().targets_mut()[0].set_tested(false);
+        assert!(!tested(&ws));
+        ws.members_mut()
+            .next()
+            .unwrap()
+            .manifest_mut()
+            .targets_mut()[0]
+            .set_tested(true);
+        assert!(tested(&ws));
+        drop(ws.default_members_mut());
+        assert!(ws.member_packages.get().is_none());
+        assert!(tested(&ws));
     }
 }
 

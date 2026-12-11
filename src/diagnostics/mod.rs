@@ -163,6 +163,33 @@ impl ScopedDiagnosticStats<'_> {
         }
     }
 
+    /// Recompute the lint and its severity every time. Defer span lookup and
+    /// rendering until a miss. Callers must include every other variable part of
+    /// their message in `fields`, including the displayed path and lint source.
+    fn manifest_lint<'a>(
+        &mut self,
+        gctx: &GlobalContext,
+        level: LintLevel,
+        source: Option<&str>,
+        fields: &[&str],
+        build: impl FnOnce() -> Vec<cargo_util_terminal::report::Group<'a>>,
+    ) -> CargoResult<()> {
+        self.record_lint(level);
+        gctx.shell()
+            .print_report_with(level.force(), |renderer, width, unicode| {
+                let render = || renderer.render(&build());
+                #[cfg(unix)]
+                if let Some(source) = source {
+                    return crate::workspace::parser::registry_cache::manifest_report(
+                        gctx, source, fields, width, unicode, render,
+                    );
+                }
+                #[cfg(not(unix))]
+                let _ = (source, fields, width, unicode);
+                render()
+            })
+    }
+
     /// Print a summary to the user
     ///
     /// **Note:** be sure to call `GlobalDiagnosticStats::ok` or equivalent to fail the operation
