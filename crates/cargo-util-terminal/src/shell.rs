@@ -451,6 +451,16 @@ impl Shell {
 
     /// Prints the passed in [`Report`] to stderr
     pub fn print_report(&mut self, report: Report<'_>, force: bool) -> CargoResult<()> {
+        self.print_report_with(force, |renderer, _, _| renderer.render(report))
+    }
+
+    /// Render a diagnostic lazily, with the same width and decoration used by
+    /// `print_report`. The stream still handles color, progress and newlines.
+    pub fn print_report_with(
+        &mut self,
+        force: bool,
+        render: impl FnOnce(Renderer, usize, bool) -> String,
+    ) -> CargoResult<()> {
         if !force && matches!(self.verbosity, Verbosity::Quiet) {
             return Ok(());
         }
@@ -462,15 +472,16 @@ impl Shell {
             .err_width()
             .diagnostic_terminal_width()
             .unwrap_or(annotate_snippets::renderer::DEFAULT_TERM_WIDTH);
-        let decor_style = if self.err_unicode() && self.unstable_flags_rustc_unicode() {
+        let unicode = self.err_unicode() && self.unstable_flags_rustc_unicode();
+        let decor_style = if unicode {
             DecorStyle::Unicode
         } else {
             DecorStyle::Ascii
         };
-        let rendered = Renderer::styled()
+        let renderer = Renderer::styled()
             .term_width(term_width)
-            .decor_style(decor_style)
-            .render(report);
+            .decor_style(decor_style);
+        let rendered = render(renderer, term_width, unicode);
         self.err().write_all(rendered.as_bytes())?;
         self.err().write_all(b"\n")?;
         Ok(())

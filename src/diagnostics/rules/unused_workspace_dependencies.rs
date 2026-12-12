@@ -124,39 +124,57 @@ pub(crate) fn lint_workspace(
     }
 
     for (i, unused) in workspace_deps.difference(&inherited_deps).enumerate() {
-        let document = maybe_pkg.document();
         let contents = maybe_pkg.contents();
         let level = lint_level.to_diagnostic_level();
         let manifest_path = workspace_rel_path(ws, manifest_path);
         let emitted_source = LINT.emitted_source(lint_level, source);
 
-        let mut primary = Group::with_title(
-            level.primary_title(format!("unused workspace dependency `{unused}`")),
-        );
-        if let Some(document) = document
-            && let Some(contents) = contents
-        {
-            let mut snippet = Snippet::source(contents).path(&manifest_path);
-            if let Some(span) =
-                get_key_value_span(document, &["workspace", "dependencies", unused.as_str()])
-            {
-                snippet = snippet.annotation(AnnotationKind::Primary.span(span.key));
-            }
-            primary = primary.element(snippet);
-        } else {
-            primary = primary.element(Origin::path(&manifest_path));
-        }
-        if i == 0 {
-            primary = primary.element(Level::NOTE.message(emitted_source));
-        }
-        let mut report = vec![primary];
-        let help = Group::with_title(Level::HELP.secondary_title(format!(
-            "consider removing the workspace dependency `{unused}`"
-        )));
-        report.push(help);
+        #[cfg(unix)]
+        let source = maybe_pkg.document_source();
+        #[cfg(not(unix))]
+        let source = None;
+        pkg_stats.manifest_lint(
+            gctx,
+            lint_level,
+            source,
+            &[
+                "unused-workspace-dependency-v1",
+                &manifest_path,
+                unused.as_str(),
+                &emitted_source,
+                if i == 0 { "first" } else { "later" },
+            ],
+            || {
+                let document = maybe_pkg.document();
+                let mut primary = Group::with_title(
+                    level.primary_title(format!("unused workspace dependency `{unused}`")),
+                );
+                if let Some(document) = document
+                    && let Some(contents) = contents
+                {
+                    let mut snippet = Snippet::source(contents).path(&manifest_path);
+                    if let Some(span) = get_key_value_span(
+                        document,
+                        &["workspace", "dependencies", unused.as_str()],
+                    ) {
+                        snippet = snippet.annotation(AnnotationKind::Primary.span(span.key));
+                    }
+                    primary = primary.element(snippet);
+                } else {
+                    primary = primary.element(Origin::path(&manifest_path));
+                }
+                if i == 0 {
+                    primary = primary.element(Level::NOTE.message(emitted_source.as_str()));
+                }
+                let mut report = vec![primary];
+                let help = Group::with_title(Level::HELP.secondary_title(format!(
+                    "consider removing the workspace dependency `{unused}`"
+                )));
+                report.push(help);
 
-        pkg_stats.record_lint(lint_level);
-        gctx.shell().print_report(&report, lint_level.force())?;
+                report
+            },
+        )?;
     }
 
     Ok(())
