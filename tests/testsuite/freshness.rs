@@ -3466,6 +3466,69 @@ fn check_generated_rust_library(path: GeneratedCratePath, split_build: bool) {
 }
 
 #[cargo_test]
+fn early_cutoff_rechecks_a_simultaneous_byte_change() {
+    assert_early_cutoff_rechecks_local_input("b", "a");
+}
+
+#[cargo_test]
+fn early_cutoff_rechecks_a_simultaneous_env_change() {
+    assert_early_cutoff_rechecks_local_input("a", "b");
+}
+
+fn assert_early_cutoff_rechecks_local_input(data: &str, env: &str) {
+    let wrapper = public_api_hash_wrapper();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\ndep = {{ path = \"dep\" }}",
+                basic_manifest("app", "0.1.0")
+            ),
+        )
+        .file("dep/Cargo.toml", &basic_lib_manifest("dep"))
+        .file("dep/src/lib.rs", "pub fn value() -> u8 { 1 }")
+        .file("src/data", "a")
+        .file(
+            "src/lib.rs",
+            r#"
+                pub fn value() -> u8 { dep::value() }
+                const _: () = assert!(include_bytes!("data")[0] == b'a');
+                const _: () = assert!(env!("LOCAL_INPUT").as_bytes()[0] == b'a');
+            "#,
+        )
+        .build();
+    let log = p.root().join("rustc-invocations");
+    let check = |input: &str| {
+        fs::write(&log, "").unwrap();
+        let mut cmd = p.cargo("-Zohm-defaults check");
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("RUSTC_WRAPPER", &wrapper)
+            .env("PUBLIC_API_HASH_WRAPPER_LOG", &log)
+            .env("LOCAL_INPUT", input);
+        cmd
+    };
+    check("a").run();
+
+    // The wrapper reports the same public hash on both dependency edits.
+    p.change_file("dep/src/lib.rs", "pub fn value() -> u8 { 2 }");
+    check("a").run();
+    assert_eq!(fs::read_to_string(&log).unwrap(), "dep\n");
+
+    p.change_file("dep/src/lib.rs", "pub fn value() -> u8 { 3 }");
+    if data != "a" {
+        let path = p.root().join("src/data");
+        let mtime = FileTime::from_last_modification_time(&path.metadata().unwrap());
+        fs::write(&path, data).unwrap();
+        filetime::set_file_mtime(&path, mtime).unwrap();
+    }
+    check(env)
+        .with_status(101)
+        .with_stderr_contains("[..]E0080[..]")
+        .run();
+    assert_eq!(fs::read_to_string(&log).unwrap(), "dep\napp\n");
+}
+
+#[cargo_test]
 fn early_cutoff_skips_check_dependents() {
     assert_early_cutoff_checks_dependents("check", Some("-Zpublic-api-hash"), "dep\n");
 }
