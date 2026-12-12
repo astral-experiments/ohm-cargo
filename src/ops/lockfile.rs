@@ -59,7 +59,9 @@ fn parse_generated_v4(contents: &str) -> Option<TomlLockfile> {
         "version = 4\n\n",
     ))?;
     let mut lines = body.lines().peekable();
-    let mut packages = Vec::<TomlLockfileDependency>::new();
+    // Typical registry entries include a 64-byte checksum and a registry URL.
+    // Bound the initial reservation even for unusual input.
+    let mut packages = Vec::<TomlLockfileDependency>::with_capacity((body.len() / 192).min(4096));
     let mut last_source = None::<TomlLockfileSourceId>;
     while let Some(header) = lines.next() {
         if header != "[[package]]" {
@@ -123,10 +125,12 @@ fn parse_generated_v4(contents: &str) -> Option<TomlLockfile> {
 
 fn unescaped_string<'a>(line: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
     let value = line.strip_prefix(prefix)?.strip_suffix(suffix)?;
-    value
-        .bytes()
-        .all(|b| b.is_ascii() && !b.is_ascii_control() && !matches!(b, b'"' | b'\\'))
-        .then_some(value)
+    // Scan the whole field so LLVM can vectorize longer values, in
+    // particular source URLs and checksums, on generated lockfiles.
+    let valid = value.bytes().fold(true, |ok, b| {
+        ok & matches!(b, b' '..=b'~') & (b != b'"') & (b != b'\\')
+    });
+    valid.then_some(value)
 }
 
 #[cfg(test)]
@@ -184,10 +188,12 @@ pub(super) fn with_pkg_lockfile<T>(
         return Ok(None);
     }
 
-    let mut f = lock_root.open_ro_shared(LOCKFILE_NAME, ws.gctx(), "Cargo.lock file")?;
+    let f = lock_root.open_ro_shared(LOCKFILE_NAME, ws.gctx(), "Cargo.lock file")?;
 
+    // Read through File so the standard library can reserve the file size.
     let mut contents = String::new();
-    f.read_to_string(&mut contents)
+    f.file()
+        .read_to_string(&mut contents)
         .with_context(|| format!("failed to read file: {}", f.path().display()))?;
 
     action(&contents, f.path()).map(Some)
