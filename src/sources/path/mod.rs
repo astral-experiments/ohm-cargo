@@ -1172,13 +1172,21 @@ fn walk(path: &Path, callback: &mut dyn FnMut(&Path) -> CargoResult<bool>) -> Ca
             return Err(e.context(cx));
         }
     };
-    let mut dirs = dirs.collect::<Vec<_>>();
-    dirs.sort_unstable_by_key(|d| d.as_ref().ok().map(|d| d.file_name()));
+    // Only directories affect traversal order. Keep errors at their
+    // original sort position, and allocate each name just once.
+    let mut children = Vec::new();
     for dir in dirs {
         let dir = dir?;
-        if dir.file_type()?.is_dir() {
-            walk(&dir.path(), callback)?;
+        match dir.file_type() {
+            Ok(kind) if kind.is_dir() => children.push((dir.file_name(), Ok(()))),
+            Ok(_) => {}
+            Err(error) => children.push((dir.file_name(), Err(error))),
         }
+    }
+    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (name, result) in children {
+        result?;
+        walk(&path.join(name), callback)?;
     }
     Ok(())
 }
