@@ -2273,6 +2273,19 @@ impl WorkspaceRootConfig {
 
         for glob in globs {
             let pathbuf = self.root_dir.join(glob);
+            // Literal directories do not require compiling and walking a glob
+            // for every member. Keep glob's handling of nonstandard spellings.
+            #[cfg(unix)]
+            if let Some(path) = pathbuf.to_str()
+                && !path.contains(['*', '?', '[', ']'])
+                && path.strip_prefix('/').is_some_and(|rest| {
+                    rest.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                })
+                && pathbuf.is_dir()
+            {
+                expanded_list.push((pathbuf, None));
+                continue;
+            }
             let expanded_paths = Self::expand_member_path(&pathbuf)?;
 
             // If glob does not find any valid paths, then put the original

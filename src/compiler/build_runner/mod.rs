@@ -2571,6 +2571,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .collect::<Vec<_>>();
         // Sort for consistent error messages.
         keys.sort_unstable();
+        // Keep each output list alive so the collision table can borrow its
+        // paths. Query the lists in the loop to report errors in unit order.
+        let mut outputs = vec![None; keys.len()];
+        output_collisions.reserve(keys.len());
         // These are kept separate to retain compatibility with older
         // versions, which generated an error when there was a duplicate lib
         // or bin (but the old code did not check bin<->lib collisions). To
@@ -2580,7 +2584,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         // yet, this retains the old behavior.
         let mut doc_libs = HashMap::default();
         let mut doc_bins = HashMap::default();
-        for unit in keys {
+        for (unit, slot) in keys.into_iter().zip(&mut outputs) {
             if unit.mode.is_doc() && self.is_primary_package(unit) {
                 // These situations have been an error since before 1.0, so it
                 // is not a warning like the other situations.
@@ -2595,8 +2599,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     doc_collision_error(unit, prev)?;
                 }
             }
-            for output in self.outputs(unit)?.iter() {
-                if let Some(other_unit) = output_collisions.insert(output.path.clone(), unit) {
+            let files = slot.insert(self.outputs(unit)?);
+            for output in files.iter() {
+                if let Some(other_unit) = output_collisions.insert(&output.path, unit) {
                     if unit.mode.is_doc() {
                         // See https://github.com/rust-lang/rust/issues/56169
                         // and https://github.com/rust-lang/rust/issues/61378
@@ -2606,12 +2611,12 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     }
                 }
                 if let Some(hardlink) = output.hardlink.as_ref() {
-                    if let Some(other_unit) = output_collisions.insert(hardlink.clone(), unit) {
+                    if let Some(other_unit) = output_collisions.insert(hardlink, unit) {
                         report_collision(unit, other_unit, hardlink, &suggestion)?;
                     }
                 }
                 if let Some(ref export_path) = output.export_path {
-                    if let Some(other_unit) = output_collisions.insert(export_path.clone(), unit) {
+                    if let Some(other_unit) = output_collisions.insert(export_path, unit) {
                         self.bcx.gctx.shell().print_report(
                             &[Level::WARNING
                                 .secondary_title(format!(

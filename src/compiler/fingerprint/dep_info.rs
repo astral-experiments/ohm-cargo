@@ -1174,6 +1174,11 @@ pub(super) fn parse_dep_info_inputs(
         make_absolute_path(*ty, pkg_root, build_root, path)
     });
     ret.recheck_dependent_links = info.recheck_dependent_links.is_some();
+    // The decoded list bounds the number of paths, but ordinary freshness
+    // skips the retained registry inputs.
+    if include_registry || !info.files.iter().any(|(ty, _, _)| ty.after_prerequisites()) {
+        ret.files.reserve(info.files.len());
+    }
     for (index, (ty, path, checksum_info)) in info.files.into_iter().enumerate() {
         if ty.after_prerequisites() {
             ret.retained_registry_inputs = true;

@@ -3103,6 +3103,215 @@ fn selected_resolution_tracks_member_specific_feature_requests() {
 
 #[cfg(unix)]
 #[cargo_test]
+fn selected_resolution_reuses_locked_git_patches_including_aliases() {
+    let _home = private_selection_home();
+    Package::new("dep", "1.0.0").publish();
+    let patch = git::repo(&paths::root().join("patch"))
+        .file("Cargo.toml", &basic_manifest("dep", "1.0.0"))
+        .file("src/lib.rs", "pub fn git_only() {}")
+        .build();
+    let member =
+        |name, deps: &str| format!("{}\n[dependencies]\n{deps}", basic_manifest(name, "0.1.0"));
+    let project = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                r#"
+                [workspace]
+                resolver = "2"
+                members = ["plain", "direct", "optional", "indirect", "renamed"]
+                [patch.crates-io]
+                git-dep = {{ package = "dep", git = "{}" }}
+                "#,
+                patch.url()
+            ),
+        )
+        .file("plain/Cargo.toml", &basic_manifest("plain", "0.1.0"))
+        .file("plain/src/lib.rs", "")
+        .file("direct/Cargo.toml", &member("direct", "dep = '1'"))
+        .file(
+            "direct/src/lib.rs",
+            "extern crate dep; pub use dep::git_only;",
+        )
+        .file(
+            "optional/Cargo.toml",
+            &member(
+                "optional",
+                "alias = { package = 'dep', version = '1', optional = true }",
+            ),
+        )
+        .file("optional/src/lib.rs", "")
+        .file(
+            "indirect/Cargo.toml",
+            &member("indirect", "optional = { path = '../optional' }"),
+        )
+        .file("indirect/src/lib.rs", "")
+        .file(
+            "renamed/Cargo.toml",
+            &member("renamed", "alias = { package = 'dep', version = '1' }"),
+        )
+        .file(
+            "renamed/src/lib.rs",
+            "extern crate alias; pub use alias::git_only;",
+        )
+        .build();
+
+    let check = |name| workspace_resolve_cache_command(&project, &format!("check -p {name}"));
+    let hit = "[..]reusing locked package selection[..]";
+    check("plain").run();
+    check("plain").run();
+    check("plain")
+        .with_stderr_contains(hit)
+        .with_stderr_does_not_contain("[..]was not used in the crate graph[..]")
+        .run();
+    // The disabled alias leaves no Git package in either the optional or indirect graph.
+    for name in ["direct", "optional", "indirect", "renamed"] {
+        check(name).run();
+        check(name)
+            .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+            .with_stderr_contains(hit)
+            .run();
+    }
+    // Any of the intervening selections may have evicted the first one.
+    check("plain")
+        .with_stderr_does_not_contain("[..]was not used in the crate graph[..]")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn selected_resolution_rechecks_git_revisions_and_feature_requests() {
+    let _home = private_selection_home();
+    let dep = git::repo(&paths::root().join("moving"))
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[features]\nfast = []",
+                basic_manifest("moving", "1.0.0")
+            ),
+        )
+        .file("src/lib.rs", "#[cfg(feature = \"fast\")] pub fn fast() {}")
+        .build();
+    let project = project()
+        .file("Cargo.toml", &format!(
+            "{}\n[dependencies]\nalias = {{ package = 'moving', git = '{}' }}\n[features]\nfast = ['alias/fast']",
+            basic_manifest("selected", "0.1.0"), dep.url()
+        ))
+        .file("src/lib.rs", "extern crate alias; #[cfg(feature = \"fast\")] pub use alias::fast;")
+        .build();
+    project.cargo("generate-lockfile").run();
+    let first = project.read_lockfile();
+    assert!(first.contains(&dep.revparse_head()));
+    let hit = "[..]reusing locked package selection[..]";
+    let check = || workspace_resolve_cache_command(&project, "check --locked -p selected");
+    check().run();
+    check().run();
+    check().with_stderr_contains(hit).run();
+    check()
+        .arg("--features=fast")
+        .with_stderr_does_not_contain(hit)
+        .run();
+    check()
+        .arg("--features=fast")
+        .with_stderr_contains(hit)
+        .run();
+
+    // Advancing the branch doesn't change a locked selection. Updating the
+    // lockfile to another revision with the very same name and version does.
+    let repo = git2::Repository::open(dep.root()).unwrap();
+    fs::write(dep.root().join("src/lib.rs"), "pub fn changed() {}").unwrap();
+    git::add(&repo);
+    let next = git::commit(&repo);
+    check().with_stderr_contains(hit).run();
+    assert_eq!(first, project.read_lockfile());
+    project.cargo("update -p moving").run();
+    let second = project.read_lockfile();
+    assert!(second.contains(&next.to_string()));
+    project.change_file("src/lib.rs", "extern crate alias; pub use alias::changed;");
+    check().with_stderr_does_not_contain(hit).run();
+    check().run();
+    check().with_stderr_contains(hit).run();
+    for _ in 0..3 {
+        check()
+            .masquerade_as_nightly_cargo(&["prerelease"])
+            .arg("-Zprerelease")
+            .with_stderr_does_not_contain(hit)
+            .run();
+    }
+    assert_eq!(second, project.read_lockfile());
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn selected_resolution_validates_git_patch_manifests_and_sources() {
+    let _home = private_selection_home();
+    Package::new("dep", "1.0.0").publish();
+    let patch = |name| {
+        git::repo(&paths::root().join(name))
+            .file("Cargo.toml", &basic_manifest("dep", "1.0.0"))
+            .file("src/lib.rs", &format!("pub fn {name}() {{}}"))
+            .build()
+    };
+    let first = patch("first");
+    let other = patch("other");
+    let manifest = |url| {
+        format!(
+            "{}\n[dependencies]\nalias = {{ package = 'dep', version = '1' }}\n[patch.crates-io]\nfix = {{package = 'dep', git = '{url}'}}",
+            basic_manifest("selected", "0.1.0")
+        )
+    };
+    let project = project()
+        .file("Cargo.toml", &manifest(first.url()))
+        .file("src/lib.rs", "extern crate alias; pub use alias::first;")
+        .build();
+    project.cargo("generate-lockfile").run();
+    let hit = "[..]reusing locked package selection[..]";
+    let check = || workspace_resolve_cache_command(&project, "check --locked -p selected");
+    check().run();
+    check().run();
+    check().with_stderr_contains(hit).run();
+    let locked = project.read_lockfile();
+
+    // These edits affect only the private test checkout. No workspace
+    // manifest, revision or lockfile has changed.
+    let glob = paths::cargo_home().join("git/checkouts/first-*/*/Cargo.toml");
+    let cached = glob::glob(glob.to_str().unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let original = fs::read_to_string(&cached).unwrap();
+    fs::write(&cached, format!("{original}\n[features]\nnew_feature = []")).unwrap();
+    check()
+        .with_stderr_contains(WORKSPACE_RESOLVE_CACHE_HIT)
+        .with_stderr_does_not_contain(hit)
+        .run();
+    check().with_stderr_contains(hit).run();
+    fs::write(&cached, basic_manifest("dep", "1.0.1")).unwrap();
+    for _ in 0..2 {
+        check().with_stderr_does_not_contain(hit).run();
+    }
+    fs::write(&cached, original).unwrap();
+    assert_eq!(locked, project.read_lockfile());
+
+    // A replacement declaring the identical package/version must win,
+    // and --locked must not use the earlier selection to hide the change.
+    project.change_file("Cargo.toml", &manifest(other.url()));
+    project.change_file("src/lib.rs", "extern crate alias; pub use alias::other;");
+    check()
+        .with_status(101)
+        .with_stderr_does_not_contain(hit)
+        .run();
+    assert_eq!(locked, project.read_lockfile());
+    project.cargo("generate-lockfile").run();
+    assert!(project.read_lockfile().contains(&other.revparse_head()));
+    check().with_stderr_does_not_contain(hit).run();
+    check().run();
+    check().with_stderr_contains(hit).run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
 fn selected_resolution_honors_locked_yanked_versions() {
     let _home = private_selection_home();
     Package::new("old", "1.0.0").publish();

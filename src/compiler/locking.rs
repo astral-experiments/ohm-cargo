@@ -138,6 +138,8 @@ impl LockManager {
             locks.is_empty(),
             "shared leases must precede other unit locks"
         );
+        // The remaining (private) units will take locks in the same map.
+        locks.reserve(build_runner.bcx.unit_graph.len());
         for group in units.chunk_by(|(_, left), (_, right)| left == right) {
             let (unit, key) = &group[0];
             let mode = group
@@ -296,8 +298,9 @@ impl LockManager {
                 flock::lock_shared(lock.file())?;
             }
         } else {
-            #[cfg(unix)]
             if locks.is_empty() {
+                locks.reserve(build_runner.bcx.unit_graph.len());
+                #[cfg(unix)]
                 Self::reserve_descriptor_budget(build_runner.bcx.unit_graph.len());
             }
 
