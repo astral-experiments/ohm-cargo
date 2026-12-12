@@ -328,7 +328,27 @@ pub fn resolve_ws_with_opts<'gctx>(
             add_patches,
             fingerprint,
         )?;
-        (Some(resolve), resolved_with_overrides)
+        if let Some(selected) = resolved_with_overrides {
+            (Some(resolve), selected)
+        } else {
+            // A patch no longer matches its locked package. Start with an
+            // unmodified registry so the full workspace resolution checks
+            // the lockfile before we select the requested packages again.
+            registry = ws.package_registry()?;
+            let (updated, _) = resolve_with_registry(ws, &mut registry, dry_run, false, None)?;
+            add_overrides(&mut registry, ws)?;
+            let selected = resolve_with_previous(
+                &mut registry,
+                ws,
+                cli_features,
+                has_dev_units,
+                Some(&updated),
+                None,
+                &specs_to_resolve,
+                false,
+            )?;
+            (Some(updated), selected)
+        }
     } else {
         let add_patches = true;
         let resolve = ops::load_pkg_lockfile(ws)?;
@@ -536,8 +556,10 @@ pub fn resolve_with_previous<'gctx>(
         register_patches,
         None,
     )
+    .map(|resolve| resolve.expect("only a cached workspace resolution can need a retry"))
 }
 
+/// Returns None if patch registration invalidated a cached workspace resolution.
 #[tracing::instrument(name = "resolve_with_previous", skip_all)]
 fn resolve_with_previous_plan<'gctx>(
     registry: &mut PackageRegistry<'gctx>,
@@ -549,7 +571,7 @@ fn resolve_with_previous_plan<'gctx>(
     specs: &[PackageIdSpec],
     register_patches: bool,
     workspace_fingerprint: Option<u64>,
-) -> CargoResult<Resolve> {
+) -> CargoResult<Option<Resolve>> {
     // We only want one Cargo at a time resolving a crate graph since this can
     // involve a lot of frobbing of the global caches.
     let _lock = ws
@@ -602,6 +624,12 @@ fn resolve_with_previous_plan<'gctx>(
         HashSet::default()
     };
 
+    // The workspace fingerprint covers Git revisions, but a local edit
+    // inside Cargo's checkout can change a package without moving HEAD.
+    if workspace_fingerprint.is_some() && !avoid_patch_ids.is_empty() {
+        return Ok(None);
+    }
+
     // Refine `keep` with patches that should avoid locking.
     let keep = |p: &PackageId| keep_previous(p) && !avoid_patch_ids.contains(p);
 
@@ -626,7 +654,7 @@ fn resolve_with_previous_plan<'gctx>(
     // Inspect the actual source summaries before lock_patches can replace
     // their package IDs with the recorded IDs from the lockfile.
     let plan_fingerprint = workspace_fingerprint
-        .filter(|_| register_patches && avoid_patch_ids.is_empty())
+        .filter(|_| register_patches)
         .and_then(|key| resolve_cache::SelectedPlan::with_patches(key, ws, previous?, registry));
     if register_patches {
         registry.lock_patches();
@@ -699,7 +727,7 @@ fn resolve_with_previous_plan<'gctx>(
     let gctx = ws.gctx();
     let mut deferred = gctx.deferred_global_last_use()?;
     deferred.save_no_error(gctx);
-    Ok(resolved)
+    Ok(Some(resolved))
 }
 
 /// Read the `paths` configuration variable to discover all path overrides that

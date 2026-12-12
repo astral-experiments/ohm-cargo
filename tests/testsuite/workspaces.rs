@@ -3287,11 +3287,19 @@ fn selected_resolution_validates_git_patch_manifests_and_sources() {
         .with_stderr_does_not_contain(hit)
         .run();
     check().with_stderr_contains(hit).run();
+    // A new version requires a lockfile update even when the checkout
+    // revision is unchanged. A failed check must not prime a new selection.
     fs::write(&cached, basic_manifest("dep", "1.0.1")).unwrap();
     for _ in 0..2 {
-        check().with_stderr_does_not_contain(hit).run();
+        check()
+            .with_status(101)
+            .with_stderr_contains("[..]cannot update the lock file [..]because --locked[..]")
+            .with_stderr_does_not_contain(hit)
+            .run();
+        assert_eq!(locked, project.read_lockfile());
     }
     fs::write(&cached, original).unwrap();
+    check().run();
     assert_eq!(locked, project.read_lockfile());
 
     // A replacement declaring the identical package/version must win,
