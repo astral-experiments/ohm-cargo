@@ -319,3 +319,138 @@ fn release_and_test_targets_do_not_share_stages() {
         assert!(relevant.flatten().all(|arg| arg != "-Zohm-shared-stages"));
     }
 }
+
+#[cargo_test]
+fn new_dependencies_change_artifact_keys_without_renaming_local_symbols() {
+    let compiler = compiler();
+    let manifest = r#"
+        [package]
+        name = "stage-app"
+        version = "0.1.0"
+        edition = "2024"
+        [profile.dev]
+        opt-level = 1
+        debug = false
+        [dependencies]
+    "#;
+    let p = project()
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "pub fn value() -> u32 { 41 }")
+        .file(
+            "src/main.rs",
+            "fn main() { println!(\"{}\", stage_app::value()); }",
+        )
+        .file("dep/Cargo.toml", &basic_manifest("stage-dep", "0.1.0"))
+        .file("dep/src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .build();
+
+    let build = |value: &str| {
+        clear_invocations();
+        cargo(&p, &compiler, "-Zohm-shared-stages build").run();
+        p.process(&p.bin("stage-app"))
+            .with_stdout_contains(value)
+            .run();
+        app_library(&invocations()).clone()
+    };
+    let first = build("41");
+    p.change_file(
+        "Cargo.toml",
+        &format!("{manifest}\nstage-dep = {{ path = 'dep' }}"),
+    );
+    p.change_file("src/lib.rs", "pub fn value() -> u32 { stage_dep::value() }");
+    let second = build("42");
+    assert_eq!(option(&first, "metadata="), option(&second, "metadata="));
+    assert_ne!(
+        option(&first, "extra-filename="),
+        option(&second, "extra-filename=")
+    );
+
+    // Only the dependency changes. Unchanged clients must see the new code.
+    p.change_file("dep/Cargo.toml", &basic_manifest("stage-dep", "0.2.0"));
+    p.change_file("dep/src/lib.rs", "pub fn value() -> u32 { 44 }");
+    let upgraded = build("44");
+    assert_eq!(option(&upgraded, "metadata="), option(&second, "metadata="));
+    assert_ne!(
+        option(&upgraded, "extra-filename="),
+        option(&second, "extra-filename=")
+    );
+
+    p.change_file("Cargo.toml", manifest);
+    p.change_file("src/lib.rs", "pub fn value() -> u32 { 43 }");
+    let third = build("43");
+    assert_eq!(option(&first, "metadata="), option(&third, "metadata="));
+    assert_eq!(
+        option(&first, "extra-filename="),
+        option(&third, "extra-filename=")
+    );
+}
+
+#[cargo_test]
+fn local_units_with_different_dependency_features_keep_disjoint_symbols() {
+    let compiler = compiler();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "root"
+            version = "0.1.0"
+            edition = "2024"
+            [workspace]
+            members = ["middle", "leaf"]
+            resolver = "2"
+            [profile.dev]
+            opt-level = 1
+            debug = false
+            [profile.dev.build-override]
+            opt-level = 1
+            debug = false
+            [dependencies]
+            middle = { path = "middle" }
+            leaf = { path = "leaf", features = ["enabled"] }
+            [build-dependencies]
+            middle = { path = "middle" }
+            "#,
+        )
+        .file("src/main.rs", "fn main() { assert!(middle::enabled()); }")
+        .file("build.rs", "fn main() { assert!(!middle::enabled()); }")
+        .file(
+            "middle/Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\nleaf = {{ path = '../leaf' }}",
+                basic_manifest("middle", "0.1.0")
+            ),
+        )
+        .file(
+            "middle/src/lib.rs",
+            "pub fn enabled() -> bool { leaf::ENABLED }",
+        )
+        .file(
+            "leaf/Cargo.toml",
+            &format!(
+                "{}\n[features]\nenabled = []",
+                basic_manifest("leaf", "0.1.0")
+            ),
+        )
+        .file(
+            "leaf/src/lib.rs",
+            r#"pub const ENABLED: bool = cfg!(feature = "enabled");"#,
+        )
+        .build();
+
+    cargo(&p, &compiler, "-Zohm-shared-stages build -p root").run();
+    p.process(&p.bin("root")).run();
+    let calls = invocations();
+    let middle: Vec<_> = calls
+        .iter()
+        .filter(|args| {
+            args.windows(2)
+                .any(|pair| pair == ["--crate-name", "middle"])
+        })
+        .collect();
+    assert_eq!(middle.len(), 2);
+    assert_ne!(
+        option(middle[0], "metadata="),
+        option(middle[1], "metadata=")
+    );
+}
