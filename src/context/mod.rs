@@ -301,6 +301,9 @@ pub struct GlobalContext {
     global_cache_tracker: OnceLock<Mutex<GlobalCacheTracker>>,
     #[cfg(unix)]
     registry_manifest_cache: OnceLock<Option<PathBuf>>,
+    /// Delay writing Git manifest records until a workspace resolution can be reused.
+    #[cfg(unix)]
+    pub(crate) reused_workspace_resolve: OnceLock<()>,
     /// A cache of modifications to make to [`GlobalContext::global_cache_tracker`],
     /// saved to disk in a batch to improve performance.
     deferred_global_last_use: OnceLock<Mutex<DeferredGlobalLastUse>>,
@@ -417,6 +420,8 @@ impl GlobalContext {
             global_cache_tracker: Default::default(),
             #[cfg(unix)]
             registry_manifest_cache: Default::default(),
+            #[cfg(unix)]
+            reused_workspace_resolve: Default::default(),
             deferred_global_last_use: Default::default(),
         }
     }
@@ -701,6 +706,7 @@ impl GlobalContext {
         #[cfg(unix)]
         {
             self.registry_manifest_cache = OnceLock::new();
+            self.reused_workspace_resolve = OnceLock::new();
         }
         self.reload_rooted_at(self.cwd.clone())?;
         Ok(())

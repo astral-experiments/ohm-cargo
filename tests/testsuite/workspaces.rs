@@ -3059,6 +3059,94 @@ fn private_selection_home() -> tempfile::TempDir {
 
 #[cfg(unix)]
 #[cargo_test]
+fn published_registry_manifest_rechecks_bytes_and_target_discovery() {
+    let _home = private_selection_home();
+    let wrapper = crate::rustflags::ohm_defaults_wrapper();
+    let manifest = r#"
+        [package]
+        name = "published"
+        version = "1.0.0"
+        edition = "2024"
+        build = false
+        readme = false
+        autolib = false
+        autobins = false
+        autotests = false
+        autoexamples = false
+        autobenches = false
+
+        [package.metadata]
+        marker = "one"
+
+        [lib]
+        name = "published"
+        path = "src/lib.rs"
+    "#;
+    Package::new("published", "1.0.0")
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "")
+        .file("src/alt.rs", "")
+        .publish();
+    let app = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\npublished = '1'",
+                basic_manifest("app", "0.1.0")
+            ),
+        )
+        .file("src/lib.rs", "")
+        .build();
+    let package = |expect_hit: bool| {
+        let output = app
+            .cargo("-Zohm-defaults=yes metadata --format-version=1")
+            .masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("RUSTC_WRAPPER", &wrapper)
+            .env("OHM_DEFAULTS_LOG", app.root().join("compiler.log"))
+            .env("CARGO_LOG", "cargo::workspace::manifest::packed=trace")
+            .exec_with_output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr.contains("reusing published registry manifest for published"),
+            expect_hit,
+            "{stderr}"
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        metadata["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pkg| pkg["name"] == "published")
+            .unwrap()
+            .clone()
+    };
+
+    let first = package(false);
+    assert_eq!(package(true), first);
+    let path = std::path::Path::new(first["manifest_path"].as_str().unwrap());
+    // Same package ID, path and file length, different build input.
+    let edited = manifest.replace("one", "two").replace("lib.rs", "alt.rs");
+    fs::write(path, &edited).unwrap();
+    let second = package(false);
+    assert_eq!(second["metadata"]["marker"], "two");
+    assert!(
+        second["targets"][0]["src_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/src/alt.rs")
+    );
+    assert_eq!(package(true), second);
+
+    // Discovery must continue even with identical manifest bytes.
+    fs::write(path, edited.replace("autobins = false", "autobins = true")).unwrap();
+    assert_eq!(package(false)["targets"].as_array().unwrap().len(), 1);
+    fs::write(path.with_file_name("src").join("main.rs"), "fn main() {}").unwrap();
+    assert_eq!(package(false)["targets"].as_array().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[cargo_test]
 fn selected_resolution_tracks_member_specific_feature_requests() {
     let _home = private_selection_home();
     let project = project()
