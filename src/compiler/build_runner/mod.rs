@@ -428,6 +428,8 @@ pub struct BuildRunner<'a, 'gctx> {
     /// with `-p` flags. If no flags are specified, then it is the defaults
     /// based on the current directory and the default workspace members.
     primary_packages: HashSet<PackageId>,
+    /// Packages with more than one unit for the same library or binary.
+    multi_unit_packages: OnceLock<HashSet<PackageId>>,
     /// Requested check units whose metadata is not consumed by another unit.
     terminal_check_units: HashSet<Unit>,
     /// Units reachable from the requested roots, excluding validation-only units.
@@ -629,6 +631,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             paired_library_units,
             reused_registry_units,
             object_required_registry_units,
+            multi_unit_packages: OnceLock::new(),
             compiler_driver_identity: OnceLock::new(),
             shared_cache_ancestor_context: OnceLock::new(),
             thinlto_cache: OnceLock::new(),

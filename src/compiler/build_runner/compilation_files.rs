@@ -2701,6 +2701,27 @@ fn metadata_of<'a>(
     &metas[unit]
 }
 
+/// Two units for the same target can differ only in dependency features.
+/// Keep the dependency hash if the package has any such ambiguity.
+fn has_local_variants(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    runner
+        .multi_unit_packages
+        .get_or_init(|| {
+            let mut seen = HashSet::default();
+            let mut multiple = HashSet::default();
+            for u in runner.bcx.unit_graph.keys() {
+                if u.target.is_lib() || u.target.is_bin() {
+                    let id = u.pkg.package_id();
+                    if !seen.insert((id, u.target.is_lib(), u.target.name())) {
+                        multiple.insert(id);
+                    }
+                }
+            }
+            multiple
+        })
+        .contains(&unit.pkg.package_id())
+}
+
 /// Computes the metadata hash for the given [`Unit`].
 fn compute_metadata(
     unit: &Unit,
@@ -2854,14 +2875,37 @@ fn compute_metadata(
         target_configs_are_different.hash(&mut shared_hasher);
     }
 
+    // In incremental builds without debuginfo, LLVM can reuse a native
+    // object only if its symbols still agree. Let a local target keep its
+    // crate disambiguator when an upstream dependency is added or removed.
+    // The unit ID below still includes the entire dependency graph. Salt
+    // both hashes so a change in eligibility also changes the artifact key.
+    let stable_symbols = shared_stages
+        && unit.profile.incremental
+        && unit.profile.opt_level.as_str() == "1"
+        && !unit.profile.debuginfo.is_turned_on()
+        && bcx.ws.is_member(&unit.pkg)
+        && (unit.target.is_bin()
+            || (unit.target.is_lib()
+                && unit
+                    .target
+                    .rustc_crate_types()
+                    .iter()
+                    .all(|kind| matches!(kind, CrateType::Lib | CrateType::Rlib))))
+        && !has_local_variants(build_runner, unit);
+    if stable_symbols {
+        "ohm-stable-local-symbols-v1".hash(&mut shared_hasher);
+    }
     let mut c_metadata_hasher = shared_hasher.clone();
-    // Mix in the target-metadata of all the dependencies of this target.
-    let mut dep_c_metadata_hashes = deps_metadata
-        .iter()
-        .map(|m| m.c_metadata)
-        .collect::<Vec<_>>();
-    dep_c_metadata_hashes.sort();
-    dep_c_metadata_hashes.hash(&mut c_metadata_hasher);
+    if !stable_symbols {
+        // Mix in the target-metadata of all the dependencies of this target.
+        let mut dep_c_metadata_hashes = deps_metadata
+            .iter()
+            .map(|m| m.c_metadata)
+            .collect::<Vec<_>>();
+        dep_c_metadata_hashes.sort();
+        dep_c_metadata_hashes.hash(&mut c_metadata_hasher);
+    }
 
     let mut unit_id_hasher = shared_hasher.clone();
     if unoptimized_helper {
