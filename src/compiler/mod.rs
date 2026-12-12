@@ -481,9 +481,25 @@ fn terminal_check_hash(runner: &BuildRunner<'_, '_>, unit: &Unit, check_messages
         || unit.artifact.is_true()
         || !unit.profile.incremental
         || !runner.bcx.ws.is_member(&unit.pkg)
-        || runner.bcx.roots.contains(unit)
         || fingerprint::unit_public_api_hash_override(runner, unit).is_some()
     {
+        return false;
+    }
+
+    // A library selected alongside its binaries is both a root and a
+    // dependency. Keep its fingerprint compatible with --lib, where there
+    // is no reader and rustc may still prefer the whole-crate hash. A graph
+    // with an intermediate reader must always request the exact key.
+    if runner.is_terminal_check_unit(unit) {
+        return !check_messages
+            && unit.pkg.manifest().targets().iter().any(|t| t.is_bin())
+            && runner
+                .bcx
+                .rustc()
+                .supports_metadata_hint(runner.bcx.gctx, "-Zohm-terminal-check-hash");
+    }
+    // The receipt changes the encoding hint, never the fingerprint.
+    if check_messages && only_unused_binary_consumers(runner, unit) {
         return false;
     }
 
