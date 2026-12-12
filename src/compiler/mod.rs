@@ -2005,7 +2005,7 @@ fn rustc(
         && !build_runner.bcx.build_config.future_incompat_report
         && !build_runner.bcx.build_config.dry_run
         && native_link_driver::declared_driver(build_runner, unit).is_some()
-        // Cargo appends the bundled linker's flags after the user's flags.
+        // The unit's rustflags end with the generated linker flags.
         && build_runner.rustflags_for_cache_admission(unit).len() < unit.rustflags.len())
     .then(|| implicit_library_dependency(build_runner, unit))
     .flatten();
@@ -3657,10 +3657,8 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
                 .map(|flag| flag.as_str())
                 .chain(extra.iter().map(String::as_str)),
         );
-        if explicit {
-            rustflags = &rustflags[..rustflags.len() - info.ohm_linker_flags];
-        } else if gctx.cli_unstable().ohm_linker()
-            == Some(crate::workspace::features::OhmLinker::Wild)
+        if !explicit
+            && gctx.cli_unstable().ohm_linker() == Some(crate::workspace::features::OhmLinker::Wild)
         {
             let linker = ohm_linker::wild_directory(&info.sysroot).join("ld.bfd");
             anyhow::ensure!(
@@ -3668,6 +3666,15 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
                 "bundled Wild linker not found at `{}`; install an Ohm toolchain that includes Wild or use `-Zohm-linker=lld`",
                 linker.display()
             );
+        }
+        let (configured, bundled) = rustflags.split_at(rustflags.len() - info.ohm_linker_flags);
+        if explicit {
+            rustflags = configured;
+        } else if may_end_options(configured) {
+            // Keep the suffix for fingerprints, but emit it before the whole
+            // trailing list. An option can take `--` as its value.
+            base.args(bundled);
+            rustflags = configured;
         }
     }
     add_compiler_args(&mut base, extra, rustflags);
