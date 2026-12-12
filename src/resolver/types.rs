@@ -104,6 +104,7 @@ pub type FeaturesSet = Rc<BTreeSet<InternedString>>;
 /// Resolver behavior, used to opt-in to new behavior that is
 /// backwards-incompatible via the `resolver` field in the manifest.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 pub enum ResolveBehavior {
     /// V1 is the original resolver behavior.
     V1,

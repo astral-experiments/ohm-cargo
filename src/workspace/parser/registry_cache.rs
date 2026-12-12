@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::SystemTime;
 
 use cargo_util_schemas::manifest::{
     InheritableDependency, PackageName, TomlInheritedDependency, TomlManifest,
@@ -174,46 +175,122 @@ impl<'a> Entry<'a> {
         }
     }
 
+    /// Packed records contain absolute target paths. Bind them to the precise
+    /// manifest location as well as its contents and the parser version.
+    pub(super) fn registry(gctx: &'a GlobalContext, path: &Path, contents: &str) -> Option<Self> {
+        if contents.len() > MAX_SOURCE {
+            return None;
+        }
+        let directory = gctx.registry_manifest_cache()?;
+        let mut key = blake3::Hasher::new_keyed(PARSER.as_bytes());
+        key.update(b"published-manifest-v2\0");
+        key.update(path.as_os_str().as_encoded_bytes());
+        key.update(&[0]);
+        key.update(contents.as_bytes());
+        Some(Self::with_key(directory, key.finalize()))
+    }
+
+    pub(super) fn read_registry(
+        &self,
+        path: &Path,
+        source: super::SourceId,
+        gctx: &GlobalContext,
+        mut contents: String,
+    ) -> super::CargoResult<super::EitherManifest> {
+        use super::{EitherManifest, Manifest, prepare_manifest};
+        if let Some(result) = self.read_payload(|bytes| {
+            if bytes.first() == Some(&0xff) {
+                let manifest = Manifest::unpack_published(bytes, &mut contents, source, gctx)?;
+                return Some(Ok(EitherManifest::Real(manifest)));
+            }
+            let original = Self::decode(bytes)?;
+            Some(prepare_manifest(
+                path,
+                source,
+                gctx,
+                false,
+                std::mem::take(&mut contents),
+                original,
+            ))
+        }) {
+            return result;
+        }
+        // Keep the spanned document for the ordinary cache if the package
+        // needs discovery, inheritance, or other inputs besides its source.
+        let doc = super::parse_document(&contents)
+            .map_err(|e| super::emit_toml_diagnostic(e.into(), &contents, path, gctx))?;
+        let original = super::deserialize_toml(toml::de::Deserializer::from(doc.clone())).map_err(
+            |mut e| {
+                e.set_input(Some(&contents));
+                super::emit_toml_diagnostic(e.into(), &contents, path, gctx)
+            },
+        )?;
+        let unused = original._unused_keys.clone();
+        let manifest = prepare_manifest(path, source, gctx, false, contents.clone(), original)?;
+        if let EitherManifest::Real(real) = &manifest
+            && let Some(bytes) = real.pack_published(gctx)
+            && self.write_payload(&bytes).is_some()
+        {
+            return Ok(manifest);
+        }
+        self.store(doc, &unused);
+        Ok(manifest)
+    }
+
     pub(super) fn read(&self) -> Option<TomlManifest> {
-        self.read_payload(|payload| {
-            let (mut manifest, unused_keys, inherited): (
-                TomlManifest,
-                BTreeSet<String>,
-                Vec<PackageName>,
-            ) = serde_json::from_slice(payload).ok()?;
-            if !inherited.is_empty() {
-                let deps = manifest.dependencies.as_mut()?;
-                for name in inherited {
-                    let value = InheritableDependency::Inherit(TomlInheritedDependency {
-                        workspace: true,
-                        features: None,
-                        optional: None,
-                        public: None,
-                        default_features: None,
-                        default_features2: None,
-                        _unused_keys: Default::default(),
-                    });
-                    if deps.insert(name, value).is_some() {
-                        return None;
-                    }
+        self.read_payload(Self::decode)
+    }
+    fn decode(payload: &[u8]) -> Option<TomlManifest> {
+        let (mut manifest, unused_keys, inherited): (
+            TomlManifest,
+            BTreeSet<String>,
+            Vec<PackageName>,
+        ) = serde_json::from_slice(payload).ok()?;
+        if !inherited.is_empty() {
+            let deps = manifest.dependencies.as_mut()?;
+            for name in inherited {
+                let value = InheritableDependency::Inherit(TomlInheritedDependency {
+                    workspace: true,
+                    features: None,
+                    optional: None,
+                    public: None,
+                    default_features: None,
+                    default_features2: None,
+                    _unused_keys: Default::default(),
+                });
+                if deps.insert(name, value).is_some() {
+                    return None;
                 }
             }
-            manifest._unused_keys = unused_keys;
-            Some(manifest)
-        })
+        }
+        manifest._unused_keys = unused_keys;
+        Some(manifest)
     }
 
     fn read_payload<T>(&self, decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
-        self.store_in_alternate.set(Some(false));
-        let mut bytes = Self::read_bytes(&self.path)?;
-        if self.path != self.alternate && self.collides(&bytes) {
-            self.store_in_alternate.set(Some(true));
-            bytes = Self::read_bytes(&self.alternate)?;
-        }
+        let bytes = self.probe()?;
         decode(self.verified_payload(&bytes)?)
     }
 
-    fn read_bytes(path: &Path) -> Option<Vec<u8>> {
+    /// If both slots belong to other keys, replace the older record. Always
+    /// overwriting the alternate lets two frequent keys evict each other
+    /// indefinitely while stale records occupy their primary slots.
+    fn probe(&self) -> Option<Vec<u8>> {
+        self.store_in_alternate.set(Some(false));
+        let (primary, modified) = Self::read_bytes(&self.path)?;
+        if self.path == self.alternate || !self.collides(&primary) {
+            return Some(primary);
+        }
+        self.store_in_alternate.set(Some(true));
+        let (alternate, other) = Self::read_bytes(&self.alternate)?;
+        if self.collides(&alternate) {
+            self.store_in_alternate.set(Some(other < modified));
+            return None;
+        }
+        Some(alternate)
+    }
+
+    fn read_bytes(path: &Path) -> Option<(Vec<u8>, Option<SystemTime>)> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -228,7 +305,7 @@ impl<'a> Entry<'a> {
         if bytes.len() as u64 != meta.len() {
             return None;
         }
-        Some(bytes)
+        Some((bytes, meta.modified().ok()))
     }
 
     fn collides(&self, bytes: &[u8]) -> bool {
@@ -299,11 +376,10 @@ impl<'a> Entry<'a> {
         }
         // The normal read-then-store path reuses its placement decision. A racing
         // writer can only cause another cache miss; every read checks the full key.
-        let alternate = self.store_in_alternate.get().unwrap_or_else(|| {
-            self.path != self.alternate
-                && Self::read_bytes(&self.path).is_some_and(|bytes| self.collides(&bytes))
-        });
-        let path = if alternate {
+        if self.store_in_alternate.get().is_none() {
+            let _ = self.probe();
+        }
+        let path = if self.store_in_alternate.get() == Some(true) {
             &self.alternate
         } else {
             &self.path
@@ -547,24 +623,42 @@ unknown-option = "keep this warning"
     }
 
     #[test]
-    fn full_choices_replace_only_the_alternate() {
-        let home = private_home();
-        let cache = directory(home.path()).unwrap();
+    fn full_choices_replace_the_older_record() {
+        use std::time::{Duration, UNIX_EPOCH};
+
         let second_source = SOURCE.replace("example", "second-fixture");
         let third_source = SOURCE.replace("example", "third-fixture");
-        let first = at_slots(&cache, SOURCE, "001", "002");
-        let second = at_slots(&cache, &second_source, "003", "004");
-        let third = at_slots(&cache, &third_source, "001", "003");
-        first.store_source(SOURCE).unwrap();
-        second.store_source(&second_source).unwrap();
-        let primary = fs::read(&first.path).unwrap();
-        assert!(third.read().is_none());
-        third.store_source(&third_source).unwrap();
-        assert_eq!(fs::read(&first.path).unwrap(), primary);
-        assert_manifest(&first, SOURCE);
-        assert_manifest(&third, &third_source);
-        assert!(second.read().is_none());
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 2);
+        // Equal timestamps select the primary, like the locked selection cache.
+        for (a, b) in [(10, 20), (20, 10), (20, 20)] {
+            let home = private_home();
+            let cache = directory(home.path()).unwrap();
+            let first = at_slots(&cache, SOURCE, "001", "002");
+            let second = at_slots(&cache, &second_source, "003", "004");
+            let third = at_slots(&cache, &third_source, "001", "003");
+            first.store_source(SOURCE).unwrap();
+            second.store_source(&second_source).unwrap();
+            for (path, seconds) in [(&first.path, a), (&second.path, b)] {
+                OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+                    .unwrap();
+            }
+            let (kept, source, evicted) = if a <= b {
+                (&second, second_source.as_str(), &first)
+            } else {
+                (&first, SOURCE, &second)
+            };
+            let before = fs::read(&kept.path).unwrap();
+            assert!(third.read().is_none());
+            third.store_source(&third_source).unwrap();
+            assert_eq!(fs::read(&kept.path).unwrap(), before);
+            assert_manifest(kept, source);
+            assert_manifest(&third, &third_source);
+            assert!(evicted.read().is_none());
+            assert_eq!(fs::read_dir(&cache).unwrap().count(), 2);
+        }
     }
 
     #[test]

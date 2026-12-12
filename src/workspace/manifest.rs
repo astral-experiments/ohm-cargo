@@ -170,6 +170,20 @@ version = "0.1.0"
     }
 }
 
+#[cfg(unix)]
+#[path = "packed_manifest.rs"]
+mod packed;
+
+#[derive(Clone, Debug)]
+enum Tomls {
+    Parsed(Option<Rc<TomlManifest>>, Rc<TomlManifest>),
+    #[cfg(unix)]
+    Published {
+        views: Rc<std::cell::OnceCell<Box<(TomlManifest, TomlManifest)>>>,
+        has_metadata: bool,
+    },
+}
+
 /// Contains all the information about a package, as loaded from a `Cargo.toml`.
 ///
 /// This is deserialized using the [`TomlManifest`] type.
@@ -178,8 +192,7 @@ pub struct Manifest {
     // alternate forms of manifests:
     contents: Option<Rc<String>>,
     document: Option<Arc<ManifestDocument>>,
-    original_toml: Option<Rc<TomlManifest>>,
-    normalized_toml: Rc<TomlManifest>,
+    tomls: Tomls,
     summary: Summary,
 
     // this form of manifest:
@@ -247,6 +260,7 @@ pub struct VirtualManifest {
 /// to validate these fields. Cargo will itself accept any valid TOML
 /// specification for these values.
 #[derive(PartialEq, Clone, Debug)]
+#[cfg_attr(unix, derive(Serialize, serde::Deserialize))]
 pub struct ManifestMetadata {
     pub authors: Vec<String>,
     pub keywords: Vec<String>,
@@ -431,7 +445,9 @@ pub struct Target {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(unix, derive(Serialize, serde::Deserialize))]
 struct TargetInner {
+    #[cfg_attr(unix, serde(with = "packed::Kind"))]
     kind: TargetKind,
     name: String,
     // Whether the name was inferred by Cargo, or explicitly given.
@@ -456,6 +472,7 @@ struct TargetInner {
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(unix, derive(Serialize, serde::Deserialize))]
 pub enum TargetSourcePath {
     Path(PathBuf),
     Metabuild,
@@ -706,8 +723,7 @@ impl Manifest {
         Manifest {
             contents,
             document: document.map(|document| Arc::new(ManifestDocument::from_parsed(document))),
-            original_toml,
-            normalized_toml,
+            tomls: Tomls::Parsed(original_toml, normalized_toml),
             summary,
 
             default_kind,
@@ -771,7 +787,20 @@ impl Manifest {
 
     /// The [`TomlManifest`] as parsed from [`Manifest::document`]
     pub fn original_toml(&self) -> Option<&TomlManifest> {
-        self.original_toml.as_deref()
+        self.toml_views().0
+    }
+
+    fn toml_views(&self) -> (Option<&TomlManifest>, &TomlManifest) {
+        match &self.tomls {
+            Tomls::Parsed(original, normalized) => (original.as_deref(), normalized),
+            #[cfg(unix)]
+            Tomls::Published { views, .. } => {
+                let pair = views.get_or_init(|| {
+                    Box::new(super::parser::published::tomls(self.contents().unwrap()))
+                });
+                (Some(&pair.0), &pair.1)
+            }
+        }
     }
     /// The [`TomlManifest`] with all fields expanded
     ///
@@ -780,7 +809,7 @@ impl Manifest {
     /// - workspace inheritance
     /// - target discovery
     pub fn normalized_toml(&self) -> &TomlManifest {
-        &self.normalized_toml
+        self.toml_views().1
     }
     pub fn summary(&self) -> &Summary {
         &self.summary
@@ -830,7 +859,7 @@ impl Manifest {
         &self.warnings
     }
     pub fn profiles(&self) -> Option<&TomlProfiles> {
-        self.normalized_toml.profile.as_ref()
+        self.normalized_toml().profile.as_ref()
     }
     pub fn publish(&self) -> &Option<Vec<String>> {
         &self.publish
@@ -920,6 +949,16 @@ impl Manifest {
     }
 
     pub fn custom_metadata(&self) -> Option<&toml::Value> {
+        #[cfg(unix)]
+        if matches!(
+            self.tomls,
+            Tomls::Published {
+                has_metadata: true,
+                ..
+            }
+        ) {
+            return self.normalized_toml().package.as_ref()?.metadata.as_ref();
+        }
         self.custom_metadata.as_ref()
     }
 

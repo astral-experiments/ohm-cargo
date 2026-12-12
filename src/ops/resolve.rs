@@ -252,6 +252,8 @@ pub fn resolve_ws_with_opts<'gctx>(
         let (resolve, add_patches, fingerprint) =
             if let Some((resolve, fingerprint)) = cached_resolve {
                 debug!("reusing the cached workspace resolution");
+                #[cfg(unix)]
+                let _ = ws.gctx().reused_workspace_resolve.set(());
                 // The lockfile graph is sufficient for package-profile validation,
                 // but it does not contain complete dependency or feature data. The
                 // selected packages are still fully resolved below, and selected
