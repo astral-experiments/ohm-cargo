@@ -149,7 +149,6 @@ use cargo_util_schemas::manifest::TomlDebugInfo;
 use cargo_util_terminal::Verbosity;
 use rustfix::diagnostics::Applicability;
 
-const RUSTDOC_CRATE_VERSION_FLAG: &str = "--crate-version";
 const OHM_DEFAULT_RUSTFLAGS: [&str; 2] = ["-Zpublic-api-hash", "-Zthreads=8"];
 const OHM_EARLY_METADATA_RUSTFLAG: &str = "-Zohm-early-metadata";
 // Allow rustc's short level-0 inlining pipeline to see the entire build helper.
@@ -3798,10 +3797,6 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
         add_extra_args(&mut rustdoc, &unit.rustdocflags);
     }
 
-    if !crate_version_flag_already_present(&rustdoc) {
-        append_crate_version_flag(unit, &mut rustdoc);
-    }
-
     build_runner.inherit_shared_cache_locks(&mut rustdoc)?;
     Ok(rustdoc)
 }
@@ -3810,6 +3805,7 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
 #[tracing::instrument(skip_all)]
 fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Work> {
     let mut rustdoc = prepare_rustdoc(build_runner, unit)?;
+    let crate_version = unit.pkg.version().to_string();
 
     let crate_name = unit.target.crate_name();
     let is_json_output = build_runner.bcx.build_config.intent.wants_doc_json_output();
@@ -3879,6 +3875,26 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
     }
 
     Ok(Work::new(move |state| {
+        // Build scripts can produce argument files, so wait for them to finish.
+        let (_streams, expanded) = if rustdoc
+            .get_args()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"@"))
+        {
+            crate::util::argfiles::rustdoc_args(&mut rustdoc)?
+        } else {
+            (Vec::new(), None)
+        };
+        let has_version = match &expanded {
+            Some(args) => crate_version_flag_already_present(args.iter().map(String::as_str)),
+            None => crate_version_flag_already_present(
+                rustdoc
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap_or_default()),
+            ),
+        };
+        if !has_version {
+            rustdoc.arg("--crate-version").arg(&crate_version);
+        }
         output_options.prepare_for_compiler();
 
         add_custom_flags(
@@ -3996,19 +4012,65 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
     }))
 }
 
-// The --crate-version flag could have already been passed in RUSTDOCFLAGS
-// or as an extra compiler argument for rustdoc
-fn crate_version_flag_already_present(rustdoc: &ProcessBuilder) -> bool {
-    rustdoc.get_args().any(|flag| {
-        flag.to_str()
-            .map_or(false, |flag| flag.starts_with(RUSTDOC_CRATE_VERSION_FLAG))
-    })
-}
-
-fn append_crate_version_flag(unit: &Unit, rustdoc: &mut ProcessBuilder) {
-    rustdoc
-        .arg(RUSTDOC_CRATE_VERSION_FLAG)
-        .arg(unit.pkg.version().to_string());
+/// Skip option values that look like a crate version, such as a path after -L.
+fn crate_version_flag_already_present<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            if name == "crate-version" {
+                return true;
+            }
+            // Rustdoc's long switches take no value. Skip the argument of other
+            // bare options, including paths spelled `--crate-version=1.0`.
+            if value.is_none()
+                && !matches!(
+                    name,
+                    "help"
+                        | "version"
+                        | "verbose"
+                        | "extern-html-root-takes-precedence"
+                        | "document-private-items"
+                        | "document-hidden-items"
+                        | "test"
+                        | "markdown-no-toc"
+                        | "display-doctest-warnings"
+                        | "sort-modules-by-appearance"
+                        | "enable-index-page"
+                        | "show-coverage"
+                        | "check"
+                        | "generate-redirect-map"
+                        | "no-run"
+                        | "show-type-layout"
+                        | "no-capture"
+                        | "generate-link-to-definition"
+                        | "scrape-tests"
+                        | "html-no-source"
+                        | "disable-minification"
+                        | "generate-macro-expansion"
+                        | "no-defaults"
+                )
+            {
+                args.next();
+            }
+        } else if let Some(short) = arg.strip_prefix('-') {
+            let mut chars = short.chars();
+            while let Some(option) = chars.next() {
+                if matches!(option, 'h' | 'v' | 'V') {
+                    continue;
+                }
+                if chars.as_str().is_empty() {
+                    args.next();
+                }
+                break;
+            }
+        }
+    }
+    false
 }
 
 enum CapLints {
