@@ -8,7 +8,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use cargo_util_schemas::manifest::TomlManifest;
+use cargo_util_schemas::manifest::{
+    InheritableDependency, PackageName, TomlInheritedDependency, TomlManifest,
+};
 use serde::Deserialize;
 
 use crate::util::GlobalContext;
@@ -23,6 +25,7 @@ const MAX_DEPTH: usize = 32;
 static PARSER: LazyLock<blake3::Hash> = LazyLock::new(|| {
     let mut hash = blake3::Hasher::new();
     hash.update(MAGIC);
+    hash.update(b"bare-inheritance-v1");
     hash.update(include_bytes!("../../../Cargo.lock"));
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update(option_env!("CARGO_COMMIT_HASH").unwrap_or("").as_bytes());
@@ -173,8 +176,28 @@ impl<'a> Entry<'a> {
 
     pub(super) fn read(&self) -> Option<TomlManifest> {
         self.read_payload(|payload| {
-            let (mut manifest, unused_keys): (TomlManifest, BTreeSet<String>) =
-                serde_json::from_slice(payload).ok()?;
+            let (mut manifest, unused_keys, inherited): (
+                TomlManifest,
+                BTreeSet<String>,
+                Vec<PackageName>,
+            ) = serde_json::from_slice(payload).ok()?;
+            if !inherited.is_empty() {
+                let deps = manifest.dependencies.as_mut()?;
+                for name in inherited {
+                    let value = InheritableDependency::Inherit(TomlInheritedDependency {
+                        workspace: true,
+                        features: None,
+                        optional: None,
+                        public: None,
+                        default_features: None,
+                        default_features2: None,
+                        _unused_keys: Default::default(),
+                    });
+                    if deps.insert(name, value).is_some() {
+                        return None;
+                    }
+                }
+            }
             manifest._unused_keys = unused_keys;
             Some(manifest)
         })
@@ -239,11 +262,30 @@ impl<'a> Entry<'a> {
         document: toml::Spanned<toml::de::DeTable<'_>>,
         unused_keys: &BTreeSet<String>,
     ) -> Option<()> {
-        let value = toml::Value::deserialize(toml::de::Deserializer::from(document)).ok()?;
+        let mut value = toml::Value::deserialize(toml::de::Deserializer::from(document)).ok()?;
         if !supported(&value, 0) {
             return None;
         }
-        let payload = serde_json::to_vec(&(&value, unused_keys)).ok()?;
+        // Encode bare inheritance as a list. Keep all other declarations on
+        // the schema path, including tables with any unrecognized keys.
+        let mut inherited = Vec::new();
+        if let Some(table) = value
+            .get_mut("dependencies")
+            .and_then(toml::Value::as_table_mut)
+        {
+            table.retain(|name, v| {
+                if let Some(entry) = v.as_table()
+                    && entry.len() == 1
+                    && entry.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+                {
+                    inherited.push(name.to_owned());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let payload = serde_json::to_vec(&(&value, unused_keys, inherited)).ok()?;
         self.write_payload(&payload)
     }
 
@@ -369,6 +411,28 @@ path = "src/lib.rs"
             format!("{:?}", entry.read().unwrap()),
             format!("{expected:?}")
         );
+    }
+
+    #[test]
+    fn cached_bare_inheritance_preserves_dependency_options() {
+        let home = private_home();
+        let dir = directory(home.path()).unwrap();
+        let bare = "[dependencies]\nfirst.workspace = true\nlast = { workspace = true }\n";
+        let mixed = format!(
+            r#"{bare}alias = {{ package = "renamed", version = "1" }}
+[dependencies.middle]
+workspace = true
+optional = true
+features = ["read"]
+default-features = false
+unknown-option = "keep this warning"
+"#
+        );
+        for source in [bare, mixed.as_str()] {
+            let entry = Entry::at(&dir, source);
+            entry.store_source(source).unwrap();
+            assert_manifest(&entry, source);
+        }
     }
 
     #[test]
@@ -852,7 +916,7 @@ path = "src/lib.rs"
         let value: toml::Value = toml::from_str(&source).unwrap();
         assert_eq!(
             &alternate[MAGIC.len() + 64..],
-            serde_json::to_vec(&(&value, &expected._unused_keys)).unwrap()
+            serde_json::to_vec(&(&value, &expected._unused_keys, Vec::<String>::new())).unwrap()
         );
         let alternate_inode = fs::metadata(&second.alternate).unwrap().ino();
         let warm = super::super::deserialize_without_document(&source, source_id, &gctx).unwrap();
