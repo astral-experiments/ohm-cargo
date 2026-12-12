@@ -200,6 +200,17 @@ fn selection_invalidates_artifacts_and_respects_overrides() {
         cargo(&p, &rustc, &format!("-Zohm-linker={mode} build")).run();
         assert!(fs::read_to_string(&log).unwrap().is_empty());
     }
+    cargo(&p, &rustc, "-Zohm-linker=wild check")
+        .env("RUSTFLAGS", "--cfg=armed --")
+        .run();
+    let output = fs::read_to_string(&log).unwrap();
+    let command = output
+        .lines()
+        .find(|line| line.starts_with("foo "))
+        .unwrap();
+    assert!(command.contains("wild-ld"), "{command}");
+    assert!(command.ends_with(" --cfg=armed --"), "{command}");
+
     // A previous Wild artifact may be reused when switching back; it must not
     // be rebuilt with LLD's flags.
     fs::write(&log, "").unwrap();
