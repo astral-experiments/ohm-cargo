@@ -8102,6 +8102,40 @@ fn supports_terminal_declaration_hash() -> bool {
 
 #[cfg(feature = "ohm-defaults")]
 #[cargo_test]
+fn terminal_declaration_hash_applies_to_a_root_library_with_a_binary() {
+    if !supports_terminal_declaration_hash() {
+        return;
+    }
+    let source = "fn private() {}\npub fn value() -> u8 { private(); 1 }";
+    let p = project()
+        .file("src/lib.rs", source)
+        .file("src/main.rs", "fn main() { let _: u8 = foo::value(); }")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("-Zohm-defaults check -v");
+        cmd.masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("CARGO_INCREMENTAL", "1")
+            .env_remove("LIBRARY_PATH");
+        cmd
+    };
+    let binary = "[..]--crate-type bin [..]";
+    check().with_stderr_contains(binary).run();
+    let shifted = source.replace("private() {}", "private() {\n    let _ = 42;\n}");
+    p.change_file("src/lib.rs", &shifted);
+    check()
+        .with_stderr_contains("[..]-Zohm-terminal-check-hash [..]--crate-type lib [..]")
+        .with_stderr_does_not_contain(binary)
+        .run();
+    p.change_file("src/lib.rs", &shifted.replace("u8", "u16"));
+    check()
+        .with_status(101)
+        .with_stderr_contains(binary)
+        .with_stderr_contains("error[E0308]: mismatched types")
+        .run();
+}
+
+#[cfg(feature = "ohm-defaults")]
+#[cargo_test]
 fn terminal_check_can_cut_off_a_transitive_change_only_for_current_consumers() {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     if cargo_test_support::process(rustc)
