@@ -2166,6 +2166,7 @@ fn rustc(
     let is_local = unit.is_local();
     let checksum_freshness =
         unit_fingerprint_method(build_runner, unit)? == FingerprintMethod::Content;
+    let input_bytes = build_runner.input_bytes.clone();
     let registry_inputs = unit.pkg.package_id().source_id().is_registry() && checksum_freshness;
     let worktree_seed_namespace = unit_worktree_seed_namespace(build_runner, unit);
     let artifact = unit.artifact;
@@ -2348,6 +2349,7 @@ fn rustc(
                     &pkg_root,
                     &build_dir,
                     registry_inputs,
+                    input_bytes.as_deref(),
                     clippy_driver_checksum.as_deref(),
                 )
             })
