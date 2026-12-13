@@ -2166,6 +2166,7 @@ fn rustc(
     let is_local = unit.is_local();
     let checksum_freshness =
         unit_fingerprint_method(build_runner, unit)? == FingerprintMethod::Content;
+    let input_bytes = build_runner.input_bytes.clone();
     let registry_inputs = unit.pkg.package_id().source_id().is_registry() && checksum_freshness;
     let worktree_seed_namespace = unit_worktree_seed_namespace(build_runner, unit);
     let artifact = unit.artifact;
@@ -2348,6 +2349,7 @@ fn rustc(
                     &pkg_root,
                     &build_dir,
                     registry_inputs,
+                    input_bytes.as_deref(),
                     clippy_driver_checksum.as_deref(),
                 )
             })
@@ -4697,14 +4699,19 @@ fn dep_paths_for_args(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> Vec<Pa
         .map(|u| build_runner.files().deps_dir(&u))
         .collect();
 
-    // We are in the hot path that needs to always run (even for rebuilds)
-    // There could be a potentially large amount of paths for large workspaces.
-    // We want to sort and dedup the paths but doing so is a bit expsensive when comparing PathBufs
-    // directly. So instead we only sort valid Utf8 paths as &str's which is a bit faster.
-    // We do not allow non utf8 paths when building, so we take advantage of that by treating them
-    // as a single value when sorting/deduplicating.
-    //
-    // For reference this saves about ~30ms on Zed
+    // Validate UTF-8 once per path. For valid paths the encoded bytes have
+    // exactly the same lexical ordering and equality as the strings.
+    if paths.iter().all(|p| p.to_str().is_some()) {
+        paths.sort_unstable_by(|a, b| {
+            a.as_os_str()
+                .as_encoded_bytes()
+                .cmp(b.as_os_str().as_encoded_bytes())
+        });
+        paths.dedup_by(|a, b| a.as_os_str() == b.as_os_str());
+        return paths;
+    }
+
+    // Preserve the existing ordering and deduplication for non-UTF-8 paths.
     paths.sort_unstable_by(|a, b| match (a.to_str(), b.to_str()) {
         (Some(a), Some(b)) => a.cmp(b),
         (Some(_), None) => std::cmp::Ordering::Less,

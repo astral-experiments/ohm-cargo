@@ -378,6 +378,8 @@
 
 pub(crate) mod dep_info;
 mod dirty_reason;
+#[cfg(target_os = "linux")]
+mod input_bytes;
 mod rustdoc;
 mod worktree;
 
@@ -1880,6 +1882,7 @@ impl LocalFingerprint {
         worktree_seed: bool,
         checksum_parallelism: ChecksumParallelism<'_>,
         defer_files: bool,
+        _input_bytes: Option<&Path>,
         observes_foreign_span: &mut bool,
         recheck_dependent_links: &mut bool,
     ) -> CargoResult<Option<StaleItem>> {
@@ -1940,6 +1943,21 @@ impl LocalFingerprint {
                 }
                 match fingerprint {
                     FingerprintMethod::Content if defer_files => Ok(None),
+                    #[cfg(target_os = "linux")]
+                    FingerprintMethod::Content
+                        if checksum_parallelism.clippy_driver.is_none()
+                            && input_bytes::validate(
+                                _input_bytes,
+                                pkg_root,
+                                build_root,
+                                &dep_info,
+                                &info.files,
+                                checksum_buffer,
+                            )
+                            .is_some() =>
+                    {
+                        Ok(None)
+                    }
                     FingerprintMethod::Content => Ok(find_stale_file_with_parallelism(
                         mtime_cache,
                         checksum_cache,
@@ -1994,6 +2012,7 @@ impl Fingerprint {
         pkg_root: &Path,
         build_root: &Path,
         registry_inputs: bool,
+        _input_bytes: Option<&Path>,
         driver_recheck: Option<&super::clippy_driver_checksum::ClippyDriverChecksum>,
     ) -> bool {
         // Preparation-time caches may still describe the previous contents.
@@ -2015,24 +2034,43 @@ impl Fingerprint {
                 };
                 // Older registry records can contain a generated input while omitting every
                 // file from the package itself. Recompile once before relying on such a record.
-                (!registry_inputs || info.retained_registry_inputs)
-                    && !info.files.is_empty()
-                    // A rebuilt dependency can introduce an alternative module without
-                    // changing any of the checksummed files. Registry sources are immutable.
-                    && info.files.iter().all(|(path, _)| {
-                        (registry_inputs && path.starts_with(pkg_root))
-                            || !has_competing_module_path(path)
-                    })
-                    && find_stale_file_with_parallelism(
-                        &mut mtimes,
-                        &mut checksums,
-                        &mut Vec::new(),
+                if (registry_inputs && !info.retained_registry_inputs) || info.files.is_empty() {
+                    return false;
+                }
+                // A prerequisite can introduce another module path without changing any
+                // checksummed file. Registry package sources are immutable.
+                if info.files.keys().any(|path| {
+                    !(registry_inputs && path.starts_with(pkg_root))
+                        && has_competing_module_path(path)
+                }) {
+                    return false;
+                }
+                let mut buffer = Vec::new();
+                #[cfg(target_os = "linux")]
+                if driver_recheck.is_none()
+                    && !registry_inputs
+                    && input_bytes::validate(
+                        _input_bytes,
+                        pkg_root,
+                        build_root,
                         &dep_info,
-                        info.files.iter().map(|(path, checksum)| (path, *checksum)),
-                        FingerprintMethod::Content,
-                        ChecksumMode::Recheck(driver_recheck),
+                        &info.files,
+                        &mut buffer,
                     )
-                    .is_none()
+                    .is_some()
+                {
+                    return true;
+                }
+                find_stale_file_with_parallelism(
+                    &mut mtimes,
+                    &mut checksums,
+                    &mut buffer,
+                    &dep_info,
+                    info.files.iter().map(|(path, checksum)| (path, *checksum)),
+                    FingerprintMethod::Content,
+                    ChecksumMode::Recheck(driver_recheck),
+                )
+                .is_none()
             })
     }
 
@@ -2394,6 +2432,7 @@ impl Fingerprint {
         cargo_exe: &Path,
         gctx: &GlobalContext,
         may_defer_files: bool,
+        input_bytes: Option<&Path>,
         checksum_parallelism: ChecksumParallelism<'_>,
     ) -> CargoResult<()> {
         assert!(!self.fs_status.get_mut().unwrap().up_to_date());
@@ -2536,6 +2575,7 @@ impl Fingerprint {
                 worktree_seed,
                 checksum_parallelism,
                 defer_files,
+                input_bytes,
                 &mut self.observes_foreign_span,
                 self.recheck_dependent_links.get_mut(),
             )? {
@@ -2782,6 +2822,7 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         cargo_exe,
         build_runner.bcx.gctx,
         may_defer_files,
+        build_runner.input_bytes.as_deref(),
         ChecksumParallelism {
             clippy_driver: build_runner.clippy_driver_checksum.as_deref(),
             #[cfg(unix)]

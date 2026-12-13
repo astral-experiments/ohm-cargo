@@ -22,6 +22,29 @@ Use `cargo +ohm -Zohm-thinlto-cache=no build --release` to disable automatic cac
 same targeted opt-out in Cargo configuration. An explicit rustc `-Zthinlto-cache=PATH` keeps its own
 directory and eviction policy.
 
+## Input bytes for repeated checks
+
+With Ohm defaults on Linux, a non-test `cargo check` can keep copies of inputs
+it has verified against rustc’s BLAKE3 checksums. Later checks still open the
+current files and compare every byte. This saves hashing on repeated checks
+when the same source and generated files are read many times.
+
+Copies live in `<target-dir>/.cargo-check-inputs`, even for shared dependencies.
+The first validation pays for the copy. Cargo replaces a slot across edits
+and feature changes. Each entry covers at most 32 MiB, with no overall size
+limit across packages. Cargo copies regular files under the package
+or build root only when their other-read bit is set and their relative path
+has no hidden components. This can include confidential source or generated
+data. Entries can outlive the original files. The cache requires a trusted
+target directory and filesystem. Cargo checks the identity and times of the
+read-only cache file and trusts the recorded association between the bytes
+and their digest. It cannot detect a forged pair of cache records.
+
+Use `cargo +ohm -Zohm-check-input-cache=no check` or set
+`ohm-check-input-cache = false` under `[unstable]` to disable reading and
+writing these records. Remove `<target-dir>/.cargo-check-inputs` to reclaim
+the space and delete existing copies.
+
 ## Shared frontend stages
 
 Ohm defaults enable frontend query reuse for compatible debug checks and builds
