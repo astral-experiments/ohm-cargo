@@ -190,15 +190,23 @@ impl ResolverContext {
 
     pub fn graph(&self) -> Graph<PackageId, HashSet<Dependency>> {
         let mut graph: Graph<PackageId, HashSet<Dependency>> = Graph::new();
-        self.activations
-            .values()
-            .for_each(|(r, _)| graph.add(r.package_id()));
-        for (i, edges) in self.parents.nodes_with_edges() {
-            graph.add(*i);
-            for (o, e) in edges {
-                let old_link = graph.link(*o, *i);
-                assert!(old_link.is_empty());
-                *old_link = e.iter().cloned().collect();
+        // Transpose the resolver's reverse edges in batches. This avoids a
+        // search in the outer ordered map for every declared dependency.
+        let mut children = HashMap::<_, Vec<_>>::default();
+        for (summary, _) in self.activations.values() {
+            children.entry(summary.package_id()).or_default();
+        }
+        for (child, parents) in self.parents.nodes_with_edges() {
+            children.entry(*child).or_default();
+            for (parent, deps) in parents {
+                children.entry(*parent).or_default().push((*child, deps));
+            }
+        }
+        for (parent, deps) in children {
+            let links = graph.children_mut(parent);
+            for (child, edge) in deps {
+                let previous = links.insert(child, edge.iter().cloned().collect());
+                assert!(previous.is_none());
             }
         }
         graph
