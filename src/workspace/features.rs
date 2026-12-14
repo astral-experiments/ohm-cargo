@@ -982,6 +982,7 @@ unstable_cli_options!(
     no_embed_metadata: Option<bool> = ("Avoid embedding metadata in library artifacts"),
     no_index_update: bool = ("Do not update the registry index even if the cache is outdated"),
     ohm_cached_doctests: Option<bool> = ("Cache inline doctests for cargo test --doc (enabled with Ohm defaults)"),
+    ohm_check_input_cache: Option<bool> = ("Keep verified input bytes for repeated Linux checks (enabled by Ohm defaults)"),
     ohm_clippy_seed_isolation: Option<bool> = ("Isolate bundled Clippy outputs from worktree snapshots (automatic when cloning is available)"),
     ohm_defaults: Option<bool> = ("Enable the defaults packaged with Ohm"),
     ohm_defer_dev_deps: Option<bool> = ("Skip proven-unused dev dependencies in targeted test rebuilds (enabled by Ohm defaults)"),
@@ -1364,6 +1365,12 @@ impl CliUnstable {
             .unwrap_or_else(|| self.ohm_defaults())
     }
 
+    /// Whether repeated checks may keep copies of verified input bytes in the target directory.
+    pub fn ohm_check_input_cache(&self) -> bool {
+        self.ohm_check_input_cache
+            .unwrap_or_else(|| self.ohm_defaults())
+    }
+
     /// Whether supported ThinLTO builds use Cargo's managed backend cache.
     pub fn ohm_thinlto_cache(&self) -> bool {
         self.ohm_thinlto_cache
@@ -1620,6 +1627,7 @@ impl CliUnstable {
             "mtime-on-use" => self.mtime_on_use = parse_empty(k, v)?,
             "no-embed-metadata" => self.no_embed_metadata = Some(parse_bool(k, v)?),
             "no-index-update" => self.no_index_update = parse_empty(k, v)?,
+            "ohm-check-input-cache" => self.ohm_check_input_cache = Some(parse_bool(k, v)?),
             "ohm-defaults" => self.ohm_defaults = Some(parse_bool(k, v)?),
             "ohm-defer-dev-deps" => self.ohm_defer_dev_deps = Some(parse_bool(k, v)?),
             "ohm-early-tests" => self.ohm_early_tests = Some(parse_bool(k, v)?),
