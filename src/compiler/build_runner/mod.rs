@@ -410,6 +410,8 @@ pub struct BuildRunner<'a, 'gctx> {
     pub checksum_cache: HashMap<PathBuf, Checksum>,
     /// Lazily allocated scratch space shared across serial input checks.
     pub(super) checksum_buffer: Vec<u8>,
+    /// Private to this workspace even when registry units use a shared build directory.
+    pub(super) input_bytes: Option<Arc<Path>>,
     pub(super) clippy_driver_checksum:
         Option<Arc<super::clippy_driver_checksum::ClippyDriverChecksum>>,
     /// A set used to track which units have been compiled.
@@ -619,6 +621,16 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             watched_input_states: HashMap::default(),
             checksum_cache: HashMap::default(),
             checksum_buffer: Vec::new(),
+            input_bytes: (cfg!(target_os = "linux")
+                && matches!(bcx.build_config.intent, UserIntent::Check { test: false })
+                && bcx.gctx.cli_unstable().ohm_check_input_cache())
+            .then(|| {
+                bcx.ws
+                    .target_dir()
+                    .as_path_unlocked()
+                    .join(".cargo-check-inputs")
+                    .into()
+            }),
             clippy_driver_checksum: super::clippy_driver_checksum::ClippyDriverChecksum::new(bcx)
                 .map(Arc::new),
             compiled: HashSet::default(),
