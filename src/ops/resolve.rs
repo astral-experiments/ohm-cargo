@@ -187,7 +187,8 @@ pub fn resolve_ws_with_opts<'gctx>(
     let feature_unification = ws.resolve_feature_unification();
     let specs_to_resolve = match feature_unification {
         FeatureUnification::Workspace => &ops::Packages::All(Vec::new()).to_package_id_specs(ws)?,
-        FeatureUnification::Selected | FeatureUnification::Package => specs,
+        FeatureUnification::Selected => ws.ohm_feature_group.as_deref().unwrap_or(specs),
+        FeatureUnification::Package => specs,
     };
     let mut registry = ws.package_registry()?;
     let (resolve, resolved_with_overrides) = if ws.require_optional_deps() {

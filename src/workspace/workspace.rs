@@ -135,6 +135,8 @@ pub struct Workspace<'gctx> {
     resolve_honors_rust_version: bool,
     /// The feature unification mode used when building packages.
     resolve_feature_unification: FeatureUnification,
+    /// Extra feature roots, never extra build targets. Only set by local check/test.
+    pub(crate) ohm_feature_group: Option<Vec<PackageIdSpec>>,
     /// Whether resolution enforces `min-publish-age`.
     resolve_honors_publish_age: bool,
     /// Latest publish time allowed for packages
@@ -317,6 +319,7 @@ impl<'gctx> Workspace<'gctx> {
             resolve_behavior: ResolveBehavior::V1,
             resolve_honors_rust_version: false,
             resolve_feature_unification: FeatureUnification::Selected,
+            ohm_feature_group: None,
             resolve_honors_publish_age: true,
             resolve_publish_time: None,
             custom_metadata: None,

@@ -16,7 +16,9 @@ use crate::util::{
 };
 use crate::workspace::Dependency;
 use crate::workspace::parser::is_embedded;
-use crate::workspace::{Edition, Package, TargetKind, Workspace, profiles::Profiles};
+use crate::workspace::{
+    Edition, Package, PackageIdSpecQuery, TargetKind, Workspace, profiles::Profiles,
+};
 use anyhow::bail;
 use cargo_util::paths;
 use cargo_util_schemas::manifest::ProfileName;
@@ -639,6 +641,63 @@ pub trait ArgMatchesExt {
         ws.set_resolve_honors_rust_version(self.honor_rust_version());
         if gctx.cli_unstable().avoid_dev_deps {
             ws.set_require_optional_deps(false);
+        }
+        Ok(ws)
+    }
+
+    /// Resolve a local check or test as if all members of a named group were
+    /// selected together. Only the actual selection gets built. Do this at the
+    /// command boundary so other commands using the same compiler intent keep
+    /// their ordinary feature selection.
+    fn workspace_for_check_or_test<'a>(
+        &self,
+        gctx: &'a GlobalContext,
+    ) -> CargoResult<Workspace<'a>> {
+        let mut ws = self.workspace(gctx)?;
+        let unstable = gctx.cli_unstable();
+        let Some(group) = &unstable.ohm_feature_group else {
+            return Ok(ws);
+        };
+        if cargo_util::is_ci()
+            || self.flag("release")
+            || self._contains("profile")
+            || self._contains("features")
+            || self.flag("all-features")
+            || self.flag("no-default-features")
+            || self.flag("workspace")
+            || self.flag("all")
+            || self._contains("exclude")
+            || self.maybe_flag("doc")
+            || self._contains("target")
+            || unstable.feature_unification
+            || unstable.avoid_dev_deps
+            || ws.resolve_behavior() == crate::resolver::ResolveBehavior::V1
+            || gctx
+                .get::<crate::context::CargoResolverConfig>(["resolver"])?
+                .feature_unification
+                .is_some()
+            || gctx.build_config()?.target.is_some()
+            || gctx.build_config()?.rustc_workspace_wrapper.is_some()
+            || gctx.get_env_os("RUSTC_WORKSPACE_WRAPPER").is_some()
+        {
+            return Ok(ws);
+        }
+        // A config file can apply to many workspaces. Never partially match a
+        // group, or bring an unrelated member into feature resolution.
+        let members: Vec<_> = ws
+            .members()
+            .filter(|m| group.iter().any(|name| name == m.name().as_str()))
+            .map(Package::package_id)
+            .collect();
+        if members.len() >= 2
+            && members.len() == group.len()
+            && self
+                .packages_from_flags()?
+                .to_package_id_specs(&ws)?
+                .iter()
+                .all(|spec| members.iter().any(|id| spec.matches(*id)))
+        {
+            ws.ohm_feature_group = Some(members.into_iter().map(|id| id.to_spec()).collect());
         }
         Ok(ws)
     }
