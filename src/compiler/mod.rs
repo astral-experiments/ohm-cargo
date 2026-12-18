@@ -438,7 +438,7 @@ fn unit_suppresses_default_public_api_hash(
                     .rustc_crate_types()
                     .iter()
                     .all(|kind| matches!(kind, CrateType::Lib | CrateType::Rlib))
-                && build_runner.is_immutable_shared_registry_unit(unit)))
+                && build_runner.registry_unit_uses_full_hash(unit)))
         && fingerprint::unit_public_api_hash_override(build_runner, unit).is_none()
 }
 

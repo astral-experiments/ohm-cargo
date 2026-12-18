@@ -1540,6 +1540,17 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .is_some_and(|files| files.is_shared_registry_unit(unit))
     }
 
+    /// Private units keep their original ownership even when they use full hashes.
+    pub(super) fn registry_unit_uses_full_hash(&self, unit: &Unit) -> bool {
+        self.files.as_ref().is_some_and(|files| {
+            if self.bcx.ws.shared_registry_cache_enabled() {
+                files.is_shared_registry_unit(unit)
+            } else {
+                files.metadata(unit).private_registry_closure
+            }
+        })
+    }
+
     /// Records the compiler context and whether a successful registry build
     /// produced cached diagnostics without changing Cargo's own fingerprints.
     ///

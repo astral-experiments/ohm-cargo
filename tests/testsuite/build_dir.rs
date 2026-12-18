@@ -2860,6 +2860,114 @@ fn shared_registry_cache_rejects_unit_lock_aliases() {
 }
 
 #[cargo_test]
+fn private_registry_foreign_spans() {
+    if !selected_compiler_supports_ohm_defaults() {
+        return;
+    }
+
+    // A proc macro inspects an imported token's raw byte positions. A public
+    // hash alone cannot prove that those positions stayed the same.
+    let producer = r#"
+        #[macro_export]
+        macro_rules! invoke { ($watch:ident) => { $watch!(foreign); } }
+    "#;
+    Package::new("producer", "1.0.0")
+        .file("src/lib.rs", producer)
+        .publish();
+    Package::new("observer", "1.0.0")
+        .proc_macro(true)
+        .file(
+            "src/lib.rs",
+            r#"
+            extern crate proc_macro;
+            use proc_macro::TokenStream;
+
+            #[proc_macro]
+            pub fn watch(input: TokenStream) -> TokenStream {
+                let token = input.into_iter().next().unwrap();
+                let _ = format!("{:?}", token.span());
+                TokenStream::new()
+            }
+        "#,
+        )
+        .publish();
+    Package::new("consumer", "1.0.0")
+        .edition("2021")
+        .dep("observer", "1.0.0")
+        .dep("producer", "1.0.0")
+        .file(
+            "src/lib.rs",
+            "use observer::watch; producer::invoke!(watch);",
+        )
+        .publish();
+    let manifest = r#"
+        [package]
+        name = "app"
+        version = "0.1.0"
+        edition = "2021"
+        [dependencies]
+        consumer = "1.0.0"
+    "#;
+    let p = project()
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "use consumer as _;")
+        .file(
+            "patched/Cargo.toml",
+            "[package]\nname = \"producer\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        )
+        .file("patched/src/lib.rs", producer)
+        .build();
+    let cargo = |command: &str| {
+        let mut cargo = p.cargo(command);
+        cargo
+            .masquerade_as_nightly_cargo(&["ohm-defaults"])
+            .env("__CARGO_OHM_DEFAULTS", "yes")
+            .env_remove("CARGO_BUILD_BUILD_DIR");
+        cargo
+    };
+    for command in ["check -v", "test --no-run -v"] {
+        cargo(command)
+            .with_stderr_line_without(
+                &[
+                    "[RUNNING] `rustc",
+                    "--crate-name producer",
+                    "-Zpublic-api-hash=no",
+                ],
+                &[],
+            )
+            .run();
+        cargo(command)
+            .with_stderr_contains("[FRESH] consumer v1.0.0")
+            .run();
+    }
+    for command in ["check --release -v", "check -v"] {
+        let mut check = cargo(command);
+        if command == "check -v" {
+            check.env("RUSTFLAGS", "-Zpublic_api_hash=yes");
+        }
+        check
+            .with_stderr_line_without(
+                &["[RUNNING] `rustc", "--crate-name producer"],
+                &["-Zpublic-api-hash=no"],
+            )
+            .run();
+    }
+    p.change_file(
+        "Cargo.toml",
+        &format!("{manifest}\n[patch.crates-io]\nproducer = {{ path = 'patched' }}\n"),
+    );
+    cargo("check -v")
+        .with_stderr_line_without(
+            &["[RUNNING] `rustc", "--crate-name consumer"],
+            &["-Zpublic-api-hash=no"],
+        )
+        .run();
+    cargo("check -v")
+        .with_stderr_contains("[CHECKING] consumer v1.0.0")
+        .run();
+}
+
+#[cargo_test]
 fn shared_registry_cache_avoids_hashing_immutable_public_apis() {
     if !selected_compiler_supports_ohm_defaults() {
         return;

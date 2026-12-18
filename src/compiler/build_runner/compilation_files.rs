@@ -107,6 +107,8 @@ pub struct Metadata {
     pub(in crate::compiler) check_only: bool,
     /// A terminal check supplying metadata for a likely follow-up request.
     pub(in crate::compiler) anticipates_metadata: bool,
+    /// The private dependency closure can bind ordinary libraries by their full crate hash.
+    pub(super) private_registry_closure: bool,
     unit_id: UnitHash,
     c_metadata: UnitHash,
     c_extra_filename: bool,
@@ -2706,6 +2708,61 @@ fn metadata_of<'a>(
     &metas[unit]
 }
 
+/// In a private target, dependency updates already select a new artifact for
+/// each registry release. Binding the complete closure by crate hash also lets
+/// rustc track macro reads of foreign spans without an always-stale marker.
+/// This changes neither eligibility for sharing nor the trust placed in macros.
+fn private_registry_closure(
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    dependencies: &[Metadata],
+) -> bool {
+    let bcx = runner.bcx;
+    let source = unit.pkg.package_id().source_id();
+    // Scripts and proc macros do not expose public-hash metadata to their
+    // consumers. Still reject local patches anywhere in their own inputs.
+    bcx.gctx.cli_unstable().ohm_defaults()
+        && !bcx.ws.shared_registry_cache_enabled()
+        && source.is_remote_registry()
+        && unit.pkg.summary().checksum().is_some()
+        && bcx
+            .packages
+            .sources()
+            .get(source)
+            .is_some_and(|s| s.replaced_source_id().is_remote_registry())
+        && matches!(bcx.build_config.requested_profile.as_str(), "dev" | "test")
+        && matches!(
+            bcx.build_config.requested_kinds.as_slice(),
+            [CompileKind::Host]
+        )
+        && bcx.rustc().wrapper.is_none()
+        && bcx.rustc().workspace_wrapper.is_none()
+        && !unit.is_std
+        && !unit.artifact.is_true()
+        && unit.pkg.manifest().links().is_none()
+        && unit.profile.codegen_backend.is_none()
+        && runner.configured_rustflags(unit).is_empty()
+        && unit
+            .profile
+            .rustflags
+            .iter()
+            .all(|flag| matches!(flag.as_str(), OHM_MACRO_HELPER | OHM_MACRO_HELPER_OFF))
+        && bcx.extra_args_for(unit).is_none_or(Vec::is_empty)
+        && !bcx.roots.contains(unit)
+        && (unit.target.is_custom_build()
+            || unit.target.proc_macro()
+            || (matches!(
+                unit.mode,
+                CompileMode::Build | CompileMode::Check { test: false }
+            ) && unit.target.is_lib()
+                && unit
+                    .target
+                    .rustc_crate_types()
+                    .iter()
+                    .all(|ty| matches!(ty, CrateType::Lib | CrateType::Rlib))))
+        && dependencies.iter().all(|dep| dep.private_registry_closure)
+}
+
 /// Computes the metadata hash for the given [`Unit`].
 fn compute_metadata(
     unit: &Unit,
@@ -2907,6 +2964,11 @@ fn compute_metadata(
             unit.rustflags.hash(&mut unit_id_hasher);
         }
     }
+    let private_registry_closure = private_registry_closure(build_runner, unit, &deps_metadata);
+    if private_registry_closure && unit.target.is_lib() && !unit.target.proc_macro() {
+        // Keep old public-hash artifacts separate, including downstream units.
+        "ohm-private-registry-full-hash-v1".hash(&mut unit_id_hasher);
+    }
     // A package can be checked directly or consumed by another checked unit.
     // Keep the unhashed terminal artifact separate without changing its symbol
     // metadata, so switching between those roles does not evict either cache.
@@ -2934,6 +2996,7 @@ fn compute_metadata(
     Metadata {
         check_only,
         anticipates_metadata: false,
+        private_registry_closure,
         unit_id,
         c_metadata,
         c_extra_filename,
