@@ -428,7 +428,15 @@ pub fn resolve_ws_with_opts<'gctx>(
                     &resolved_with_overrides,
                     &pkg_set,
                     cli_features,
-                    specs_to_resolve,
+                    // The first pass includes all peers to make their dependency
+                    // edges available. Only real roots get normal activation.
+                    if ws.ohm_feature_group.is_some()
+                        && ws.gctx().cli_unstable().ohm_feature_peers.is_some()
+                    {
+                        specs
+                    } else {
+                        specs_to_resolve
+                    },
                     requested_targets,
                     FeatureOpts::new(ws, has_dev_units, force_all_targets)?,
                 )?,

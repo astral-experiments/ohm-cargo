@@ -1911,6 +1911,32 @@ target selection, in CI (`CI` or `TF_BUILD`), for workspace compiler
 wrappers, and for `test --doc`. Cargo's own feature-unification setting
 or `-Zfeature-unification` takes precedence.
 
+### Ohm feature peers
+
+`-Zohm-feature-peers=app,parser` is a narrower alternative for applications
+that configure the same external dependency differently. You can also set
+`unstable.ohm-feature-peers = ["app", "parser"]` in local Cargo config.
+Choose only one of feature peers and feature groups.
+
+Cargo activates the selected roots normally. For each additional peer it
+imports non-optional dependency requests, including default features on
+those dependencies. It skips direct requests for external packages that
+a selected root also depends on directly in the same feature domain.
+For example, if both applications depend on a logging crate, a feature
+set on the peer's dependency line alone won't carry over to your check.
+
+This rule doesn't filter real dependency paths. A shared workspace library
+can still enable a feature on that logging crate, and selecting both
+applications still unifies their features normally. Features forwarded
+by an unselected peer's own default features aren't imported directly.
+Cargo still resolves the peer graph and may download extra dependencies.
+
+The same warnings and restrictions as for groups apply. Peers can mask
+missing feature declarations, change behavior and add cold build work.
+Check packages separately without this option before shipping. Cargo also
+uses ordinary resolution with `-Zbindeps`, `-Zfeatures`, or when any named
+member has a proc-macro target or a target with required features.
+
 ## lockfile-publish-time
 
 * Original Issue: [#5221](https://github.com/rust-lang/cargo/issues/5221)

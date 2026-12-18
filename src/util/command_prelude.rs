@@ -645,8 +645,8 @@ pub trait ArgMatchesExt {
         Ok(ws)
     }
 
-    /// Resolve a local check or test as if all members of a named group were
-    /// selected together. Only the actual selection gets built. Do this at the
+    /// Include the named peers in dependency resolution for local checks and
+    /// tests. Only the actual selection gets built. Do this at the
     /// command boundary so other commands using the same compiler intent keep
     /// their ordinary feature selection.
     fn workspace_for_check_or_test<'a>(
@@ -655,8 +655,13 @@ pub trait ArgMatchesExt {
     ) -> CargoResult<Workspace<'a>> {
         let mut ws = self.workspace(gctx)?;
         let unstable = gctx.cli_unstable();
-        let Some(group) = &unstable.ohm_feature_group else {
-            return Ok(ws);
+        let (group, peers) = match (&unstable.ohm_feature_group, &unstable.ohm_feature_peers) {
+            (None, None) => return Ok(ws),
+            (Some(names), None) => (names, false),
+            (None, Some(names)) => (names, true),
+            (Some(_), Some(_)) => {
+                bail!("select only one of -Zohm-feature-group and -Zohm-feature-peers")
+            }
         };
         if cargo_util::is_ci()
             || self.flag("release")
@@ -697,6 +702,20 @@ pub trait ArgMatchesExt {
                 .iter()
                 .all(|spec| members.iter().any(|id| spec.matches(*id)))
         {
+            // Only import peer edges for ordinary roots. Artifact dependencies
+            // and proc-macro roots have additional feature domains. Keep root
+            // selection independent of peer requests for required features.
+            if peers
+                && (unstable.bindeps
+                    || unstable.features.is_some()
+                    || ws.members().any(|m| {
+                        members.contains(&m.package_id())
+                            && (m.proc_macro()
+                                || m.targets().iter().any(|t| t.required_features().is_some()))
+                    }))
+            {
+                return Ok(ws);
+            }
             ws.ohm_feature_group = Some(members.into_iter().map(|id| id.to_spec()).collect());
         }
         Ok(ws)

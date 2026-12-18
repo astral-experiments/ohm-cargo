@@ -505,6 +505,45 @@ impl<'a, 'gctx> FeatureResolver<'a, 'gctx> {
             };
             self.activate_pkg(member.package_id(), fk, &fvs)?;
         }
+        if let Some(group) = &self.ws.ohm_feature_group
+            && self.ws.gctx().cli_unstable().ohm_feature_peers.is_some()
+        {
+            self.activate_peer_dependencies(group, cli_features, &member_features)?;
+        }
+        Ok(())
+    }
+
+    /// Import only the non-optional dependency requests of each extra peer,
+    /// except for external dependencies also declared directly by a real root.
+    /// A peer can still request features through a workspace library. Always
+    /// follow those transitive edges, including edges back into a peer. Never
+    /// mark a peer itself processed just because it contributed requests here.
+    fn activate_peer_dependencies(
+        &mut self,
+        group: &[PackageIdSpec],
+        cli: &CliFeatures,
+        selected: &[(&crate::workspace::Package, CliFeatures)],
+    ) -> CargoResult<()> {
+        let mut direct = HashSet::default();
+        for (member, _) in selected {
+            for (id, _, fk) in self.deps(member.package_id(), FeaturesFor::default(), None)? {
+                if !self.ws.is_member_id(id) {
+                    direct.insert((id, fk));
+                }
+            }
+        }
+        for (peer, _) in self.ws.members_with_features(group, cli)? {
+            let id = peer.package_id();
+            if selected.iter().any(|(root, _)| root.package_id() == id) {
+                continue;
+            }
+            for (child, dep, fk) in self.deps(id, FeaturesFor::default(), None)? {
+                if !dep.is_optional() && !direct.contains(&(child, fk)) {
+                    let fvs = self.fvs_from_dependency(child, dep);
+                    self.activate_pkg(child, fk, &fvs)?;
+                }
+            }
+        }
         Ok(())
     }
 
