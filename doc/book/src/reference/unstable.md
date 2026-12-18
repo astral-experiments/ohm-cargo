@@ -1884,6 +1884,33 @@ Specify which packages participate in [feature unification](../reference/feature
 * `package`: Dependency features are considered on a package-by-package basis,
   preferring duplicate builds of dependencies when different sets of features are activated by the packages.
 
+### Ohm feature groups
+
+When switching between a few workspace members, you can opt into resolving
+their features together for local checks and tests. This example uses a
+workspace containing `app` and `parser`.
+
+```console
+cargo +ohm check -p app -Zohm-feature-group=app,parser
+cargo +ohm check -p parser -Zohm-feature-group=app,parser
+```
+
+Both checks resolve features as if you had passed `-p app -p parser`.
+Each builds only the requested package and its dependencies. You can also
+set `unstable.ohm-feature-group = ["app", "parser"]` in local Cargo config.
+Use distinct, exact member names. A missing member or a selection outside
+the group falls back to ordinary resolution.
+
+**A grouped build can hide a missing feature declaration.** It can also
+activate optional dependencies, change behavior or slow a cold build.
+Keep groups small and verify each package independently before shipping.
+
+Groups apply to local `check` and `test` commands with resolver 2 or 3.
+They are ignored with explicit feature, profile, release, workspace or
+target selection, in CI (`CI` or `TF_BUILD`), for workspace compiler
+wrappers, and for `test --doc`. Cargo's own feature-unification setting
+or `-Zfeature-unification` takes precedence.
+
 ## lockfile-publish-time
 
 * Original Issue: [#5221](https://github.com/rust-lang/cargo/issues/5221)

@@ -68,7 +68,7 @@ pub fn cli() -> Command {
 }
 
 pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
-    let ws = args.workspace(gctx)?;
+    let ws = args.workspace_for_check_or_test(gctx)?;
 
     let mut compile_opts =
         args.compile_options(gctx, UserIntent::Test, Some(&ws), ProfileChecking::Custom)?;

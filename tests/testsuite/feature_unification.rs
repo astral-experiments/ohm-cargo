@@ -1895,3 +1895,122 @@ fn feature_unification_of_cli_features_within_workspace() {
 "#]])
         .run();
 }
+
+#[cargo_test]
+fn ohm_feature_group_only_widens_local_feature_roots() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            resolver = "2"
+            members = ["common", "a", "b", "other"]
+        "#,
+        )
+        .file(
+            "common/Cargo.toml",
+            &format!(
+                "{}\n[features]\nextra = []\nunrelated = []\n",
+                basic_manifest("common", "1.0.0")
+            ),
+        )
+        .file(
+            "common/src/lib.rs",
+            r#"
+            #[cfg(feature = "extra")]
+            pub fn from_b() {}
+            #[cfg(feature = "unrelated")]
+            compile_error!("unrelated member leaked into group");
+        "#,
+        )
+        .file(
+            "a/Cargo.toml",
+            &format!(
+                r#"{}
+            [dependencies]
+            common = {{ path = "../common" }}
+            [features]
+            explicit = []
+        "#,
+                basic_manifest("a", "1.0.0")
+            ),
+        )
+        .file("a/src/lib.rs", "pub fn needs_b() { common::from_b(); }")
+        .file(
+            "b/Cargo.toml",
+            &format!(
+                r#"{}
+            [dependencies]
+            common = {{ path = "../common", features = ["extra"] }}
+        "#,
+                basic_manifest("b", "1.0.0")
+            ),
+        )
+        .file(
+            "b/src/lib.rs",
+            r#"compile_error!("b should not be built");"#,
+        )
+        .file(
+            "other/Cargo.toml",
+            &format!(
+                r#"{}
+            [dependencies]
+            common = {{ path = "../common", features = ["unrelated"] }}
+        "#,
+                basic_manifest("other", "1.0.0")
+            ),
+        )
+        .file("other/src/lib.rs", "")
+        .build();
+    let cargo = |command: &str| {
+        let mut cmd = p.cargo(command);
+        cmd.masquerade_as_nightly_cargo(&["ohm-feature-group", "feature-unification"])
+            .env_remove("CI")
+            .env_remove("TF_BUILD");
+        cmd
+    };
+    let group = "-Zohm-feature-group=a,b";
+    for command in ["check -p a", "test -p a --no-run"] {
+        cargo(command).arg(group).run();
+        cargo(command)
+            .with_status(101)
+            .with_stderr_contains("[..]cannot find function `from_b` in [..]")
+            .run();
+    }
+    cargo("check -p a")
+        .arg("--config")
+        .arg(r#"unstable.ohm-feature-group=["a","b"]"#)
+        .run();
+    for command in [
+        "build -p a",
+        "check -p a --release",
+        "test -p a --no-run --release",
+        "check -p a --profile dev",
+        "check -p a --features explicit",
+        "check -p a --no-default-features",
+        "check -p a --all-features",
+        "check -p a -Zfeature-unification",
+    ] {
+        cargo(command)
+            .arg(group)
+            .with_status(101)
+            .with_stderr_contains("[..]cannot find function `from_b` in [..]")
+            .run();
+    }
+    for flag in [
+        "-Zohm-feature-group=a,b,missing",
+        "-Zohm-feature-group=b,common",
+    ] {
+        cargo("check -p a")
+            .arg(flag)
+            .with_status(101)
+            .with_stderr_contains("[..]cannot find function `from_b` in [..]")
+            .run();
+    }
+    cargo("check -p a")
+        .arg(group)
+        .env("CI", "1")
+        .with_status(101)
+        .with_stderr_contains("[..]cannot find function `from_b` in [..]")
+        .run();
+}

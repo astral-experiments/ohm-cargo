@@ -987,6 +987,8 @@ unstable_cli_options!(
     ohm_defaults: Option<bool> = ("Enable the defaults packaged with Ohm"),
     ohm_defer_dev_deps: Option<bool> = ("Skip proven-unused dev dependencies in targeted test rebuilds (enabled by Ohm defaults)"),
     ohm_early_tests: Option<bool> = ("Compile eligible integration tests alongside their package library (enabled by Ohm defaults)"),
+    #[serde(deserialize_with = "deserialize_comma_separated_list")]
+    ohm_feature_group: Option<Vec<String>> = ("Unify features for named workspace members during local checks and tests (opt-in)"),
     ohm_focused_tests: bool = ("Compile only an explicitly selected exact library test"),
     ohm_linker: Option<OhmLinker> = ("Select a bundled linker for native Linux x86-64 builds: wild or lld"),
     ohm_native_tool_trust: OhmNativeToolTrust = ("Set native-tool trust for shared registry artifacts: strict (default), build-scripts, or all (potentially unsound)"),
@@ -1645,6 +1647,13 @@ impl CliUnstable {
             }
             "ohm-thinlto-cache" => self.ohm_thinlto_cache = Some(parse_bool(k, v)?),
             "ohm-shared-stages" => self.ohm_shared_stages = Some(parse_bool(k, v)?),
+            "ohm-feature-group" => {
+                let group = parse_list(v);
+                if group.len() < 2 || group.iter().any(String::is_empty) {
+                    bail!("expected at least two member names in -Zohm-feature-group=a,b");
+                }
+                self.ohm_feature_group = Some(group);
+            }
             "ohm-focused-tests" => self.ohm_focused_tests = parse_empty(k, v)?,
             "ohm-linker" => {
                 self.ohm_linker = Some(match v {
