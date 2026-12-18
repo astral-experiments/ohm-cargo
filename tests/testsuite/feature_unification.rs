@@ -2014,3 +2014,170 @@ fn ohm_feature_group_only_widens_local_feature_roots() {
         .with_stderr_contains("[..]cannot find function `from_b` in [..]")
         .run();
 }
+
+#[cargo_test]
+fn ohm_peers_protect_direct_external_features_and_keep_workspace_requests() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            resolver = "2"
+            members = ["common", "a", "b"]
+            exclude = ["external"]
+        "#,
+        )
+        .file(
+            "common/Cargo.toml",
+            &format!(
+                "{}\n[features]\nshared = []",
+                basic_manifest("common", "1.0.0")
+            ),
+        )
+        .file(
+            "common/src/lib.rs",
+            r#"#[cfg(feature = "shared")] pub fn shared() {}"#,
+        )
+        .file(
+            "external/Cargo.toml",
+            &format!(
+                "{}\n[features]\nlog = []",
+                basic_manifest("external", "1.0.0")
+            ),
+        )
+        .file(
+            "external/src/lib.rs",
+            r#"
+            #[cfg(feature = "log")]
+            compile_error!("peer logging active");
+            pub fn local() {}
+        "#,
+        )
+        .file(
+            "a/Cargo.toml",
+            &format!(
+                r#"{}
+            [dependencies]
+            common = {{ path = "../common" }}
+            renamed = {{ package = "external", path = "../external", optional = true }}
+            [features]
+            default = ["dep:renamed"]
+        "#,
+                basic_manifest("a", "1.0.0")
+            ),
+        )
+        .file(
+            "a/src/lib.rs",
+            "pub fn run() { common::shared(); renamed::local(); }",
+        )
+        .file(
+            "b/Cargo.toml",
+            &format!(
+                r#"{}
+            [dependencies]
+            common = {{ path = "../common", features = ["shared"] }}
+            external = {{ path = "../external", features = ["log"] }}
+        "#,
+                basic_manifest("b", "1.0.0")
+            ),
+        )
+        .file("b/src/lib.rs", r#"compile_error!("not a build root");"#)
+        .build();
+    let cargo = |cmd: &str| {
+        let mut run = p.cargo(cmd);
+        run.masquerade_as_nightly_cargo(&["ohm-feature-peers", "ohm-feature-group"])
+            .env_remove("CI")
+            .env_remove("TF_BUILD");
+        run
+    };
+    let peers = "-Zohm-feature-peers=a,b";
+    for cmd in ["check -p a", "test --no-run -p a"] {
+        cargo(cmd).arg(peers).run();
+        cargo(cmd)
+            .arg("-Zohm-feature-group=a,b")
+            .with_status(101)
+            .with_stderr_contains("[..]peer logging active[..]")
+            .run();
+    }
+    cargo("check -p a")
+        .arg("--config")
+        .arg(r#"unstable.ohm-feature-peers=["a","b"]"#)
+        .run();
+    cargo("check -p a")
+        .arg(peers)
+        .arg("-Zohm-feature-group=a,b")
+        .with_status(101)
+        .with_stderr_contains("[..]select only one of[..]")
+        .run();
+    for cmd in [
+        "check -p a --features default",
+        "check -p a --release",
+        "build -p a",
+    ] {
+        cargo(cmd)
+            .arg(peers)
+            .with_status(101)
+            .with_stderr_contains("[..]cannot find function `shared`[..]")
+            .run();
+    }
+    // Explicitly selecting the peer still requests its external features.
+    cargo("check -p a -p b")
+        .arg(peers)
+        .with_status(101)
+        .with_stderr_contains("[..]peer logging active[..]")
+        .run();
+}
+
+#[cargo_test]
+fn ohm_peers_do_not_suppress_real_transitive_requests() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            resolver = "2"
+            members = ["a", "b"]
+            exclude = ["external"]
+        "#,
+        )
+        .file(
+            "external/Cargo.toml",
+            &format!(
+                "{}\n[features]\nextra = []",
+                basic_manifest("external", "1.0.0")
+            ),
+        )
+        .file(
+            "external/src/lib.rs",
+            r#"#[cfg(feature = "extra")] pub fn needed_by_b() {}"#,
+        )
+        .file(
+            "a/Cargo.toml",
+            &format!(
+                r#"{}
+            [dependencies]
+            external = {{ path = "../external" }}
+            b = {{ path = "../b" }}
+        "#,
+                basic_manifest("a", "1.0.0")
+            ),
+        )
+        .file("a/src/lib.rs", "pub fn run() { b::run(); }")
+        .file(
+            "b/Cargo.toml",
+            &format!(
+                r#"{}
+            [dependencies]
+            external = {{ path = "../external", features = ["extra"] }}
+        "#,
+                basic_manifest("b", "1.0.0")
+            ),
+        )
+        .file("b/src/lib.rs", "pub fn run() { external::needed_by_b(); }")
+        .build();
+    p.cargo("check -p a -Zohm-feature-peers=a,b")
+        .masquerade_as_nightly_cargo(&["ohm-feature-peers"])
+        .env_remove("CI")
+        .env_remove("TF_BUILD")
+        .run();
+}

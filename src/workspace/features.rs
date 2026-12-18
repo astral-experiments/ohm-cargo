@@ -989,6 +989,8 @@ unstable_cli_options!(
     ohm_early_tests: Option<bool> = ("Compile eligible integration tests alongside their package library (enabled by Ohm defaults)"),
     #[serde(deserialize_with = "deserialize_comma_separated_list")]
     ohm_feature_group: Option<Vec<String>> = ("Unify features for named workspace members during local checks and tests (opt-in)"),
+    #[serde(deserialize_with = "deserialize_comma_separated_list")]
+    ohm_feature_peers: Option<Vec<String>> = ("Share dependency requests from named workspace peers in local checks and tests (opt-in)"),
     ohm_focused_tests: bool = ("Compile only an explicitly selected exact library test"),
     ohm_linker: Option<OhmLinker> = ("Select a bundled linker for native Linux x86-64 builds: wild or lld"),
     ohm_native_tool_trust: OhmNativeToolTrust = ("Set native-tool trust for shared registry artifacts: strict (default), build-scripts, or all (potentially unsound)"),
@@ -1647,12 +1649,16 @@ impl CliUnstable {
             }
             "ohm-thinlto-cache" => self.ohm_thinlto_cache = Some(parse_bool(k, v)?),
             "ohm-shared-stages" => self.ohm_shared_stages = Some(parse_bool(k, v)?),
-            "ohm-feature-group" => {
+            "ohm-feature-group" | "ohm-feature-peers" => {
                 let group = parse_list(v);
                 if group.len() < 2 || group.iter().any(String::is_empty) {
-                    bail!("expected at least two member names in -Zohm-feature-group=a,b");
+                    bail!("expected at least two member names in -Z{k}=a,b");
                 }
-                self.ohm_feature_group = Some(group);
+                if k == "ohm-feature-group" {
+                    self.ohm_feature_group = Some(group);
+                } else {
+                    self.ohm_feature_peers = Some(group);
+                }
             }
             "ohm-focused-tests" => self.ohm_focused_tests = parse_empty(k, v)?,
             "ohm-linker" => {
